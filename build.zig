@@ -31,4 +31,19 @@ pub fn build(b: *std.Build) void {
     run_spec.addFileArg(b.path("tests/spec/gfm-extensions.txt"));
     run_spec.addPassthruArgs();
     b.step("spec", "Run CommonMark 0.31.2 and GFM conformance tests").dependOn(&run_spec.step);
+
+    // Benchmark executable.
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("tools/bench.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    bench_mod.addImport("vellum", vellum);
+    const bench_exe = b.addExecutable(.{
+        .name = "vellum-bench",
+        .root_module = bench_mod,
+    });
+    const run_bench = b.addRunArtifact(bench_exe);
+    run_bench.addPassthruArgs();
+    b.step("bench", "Run vellum throughput and O(n) scaling benchmarks").dependOn(&run_bench.step);
 }

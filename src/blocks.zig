@@ -252,8 +252,12 @@ pub fn parseBlocks(gpa: std.mem.Allocator, src: []const u8, options: ev.Options)
     defer p.unesc_buf.deinit(gpa);
     defer p.tmp_aligns.deinit(gpa);
 
+    // Pre-reserve flat arrays proportional to input size to avoid repeated reallocations.
+    try p.tree.nodes.ensureTotalCapacity(gpa, @max(64, src.len / 48));
+    try p.tree.lines.ensureTotalCapacity(gpa, @max(64, src.len / 24));
+
     // Node 0: document root
-    try p.tree.nodes.append(gpa, .{
+    p.tree.nodes.appendAssumeCapacity(.{
         .kind = .document,
         .source = .{ .start = 0, .end = @intCast(src.len) },
     });
@@ -272,8 +276,7 @@ pub fn parseBlocks(gpa: std.mem.Allocator, src: []const u8, options: ev.Options)
     }
     while (pos < src.len) : (line_num += 1) {
         const line_start = pos;
-        var i = pos;
-        while (i < src.len and src[i] != '\n' and src[i] != '\r') i += 1;
+        var i = std.mem.indexOfAnyPos(u8, src, pos, "\n\r") orelse src.len;
         const line_content_end = i;
         var has_nl = false;
         if (i < src.len) {

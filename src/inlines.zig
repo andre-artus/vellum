@@ -109,12 +109,20 @@ pub const InlineParser = struct {
     // O(n) failure-position caches per block:
     backtick_failed: [64]usize = @splat(0),
     backtick_long_failed: usize = 0,
+    backtick_dirty: bool = false,
+    arena_dirty: bool = false,
     html_failed: [6]usize = @splat(0), // 0=open, 1=close, 2=comment, 3=pi, 4=decl, 5=cdata
     math_failed_single: usize = 0,
     math_failed_double: usize = 0,
     wikilink_failed: usize = 0,
+    special: [256]bool = @splat(false),
 
     pub fn init(gpa: std.mem.Allocator, src: []const u8, tree: *const blocks.BlockTree, options: ev.Options) InlineParser {
+        var sp: [256]bool = @splat(false);
+        for ("\n\\`&<*_![]") |c| sp[c] = true;
+        if (options.extensions.strikethrough) sp['~'] = true;
+        if (options.extensions.math) sp['$'] = true;
+        if (options.extensions.footnotes) sp['^'] = true;
         return .{
             .gpa = gpa,
             .src = src,
@@ -122,6 +130,7 @@ pub const InlineParser = struct {
             .options = options,
             .arena = .init(gpa),
             .fn_arena = .init(gpa),
+            .special = sp,
         };
     }
 
@@ -231,7 +240,7 @@ pub const InlineParser = struct {
                 var lang: []const u8 = "";
                 if (n.info_end > n.info_start) {
                     try lex.unescapeInto(self.gpa, &self.tmp_buf, self.src[n.info_start..n.info_end]);
-                    info = try self.arena.allocator().dupe(u8, self.tmp_buf.items);
+                    info = try self.arenaAlloc().dupe(u8, self.tmp_buf.items);
                     var sp: usize = 0;
                     while (sp < info.len and info[sp] != ' ' and info[sp] != '\t') sp += 1;
                     lang = info[0..sp];
@@ -487,17 +496,46 @@ pub const InlineParser = struct {
         self.tail = none;
         self.delims.clearRetainingCapacity();
         self.brackets.clearRetainingCapacity();
-        _ = self.arena.reset(.retain_capacity);
-        self.backtick_failed = @splat(0);
-        self.backtick_long_failed = 0;
+        if (self.arena_dirty) {
+            _ = self.arena.reset(.retain_capacity);
+            self.arena_dirty = false;
+        }
+        if (self.backtick_dirty) {
+            self.backtick_failed = @splat(0);
+            self.backtick_long_failed = 0;
+            self.backtick_dirty = false;
+        }
         self.html_failed = @splat(0);
         self.math_failed_single = 0;
         self.math_failed_double = 0;
         self.wikilink_failed = 0;
     }
 
+    fn arenaAlloc(self: *InlineParser) std.mem.Allocator {
+        self.arena_dirty = true;
+        return self.arena.allocator();
+    }
+
+    fn hasInlineSpecial(self: *const InlineParser, s: []const u8) bool {
+        const sp = &self.special;
+        for (s) |c| {
+            if (sp[c] or c == 0) return true;
+        }
+        return false;
+    }
+
     fn parseAndEmitSingleSlice(self: *InlineParser, raw: []const u8, src_start: u32, handler: anytype) !void {
         if (raw.len == 0) return;
+        if (!self.hasInlineSpecial(raw)) {
+            const span: ev.SourceSpan = .{ .start = src_start, .end = src_start + @as(u32, @intCast(raw.len)) };
+            if (self.options.extensions.autolinks) {
+                _ = self.arena.reset(.retain_capacity);
+                try gfm_autolinks.emitWithAutolinks(self.arenaAlloc(), raw, span, handler);
+            } else {
+                try handler.text(.normal, raw, span);
+            }
+            return;
+        }
         self.resetBlockState();
         try self.line_map.append(self.gpa, .{ .buf_start = 0, .src_start = src_start });
         try lex.appendReplaceNul(self.gpa, &self.buf, raw);
@@ -507,6 +545,25 @@ pub const InlineParser = struct {
     fn parseAndEmitInlines(self: *InlineParser, idx: u32, trim_final_ws: bool, handler: anytype) !void {
         const lines = self.tree.nodeLines(idx);
         if (lines.len == 0) return;
+
+        // Zero-copy fast path for single-line blocks with no inline syntax triggers!
+        if (lines.len == 1) {
+            var raw = self.src[lines[0].start..lines[0].end];
+            if (trim_final_ws) {
+                while (raw.len > 0 and (raw[raw.len - 1] == ' ' or raw[raw.len - 1] == '\t')) raw.len -= 1;
+            }
+            if (raw.len == 0) return;
+            if (!self.hasInlineSpecial(raw)) {
+                const span: ev.SourceSpan = .{ .start = lines[0].start, .end = lines[0].start + @as(u32, @intCast(raw.len)) };
+                if (self.options.extensions.autolinks) {
+                    _ = self.arena.reset(.retain_capacity);
+                    try gfm_autolinks.emitWithAutolinks(self.arenaAlloc(), raw, span, handler);
+                } else {
+                    try handler.text(.normal, raw, span);
+                }
+                return;
+            }
+        }
 
         self.resetBlockState();
 
@@ -542,8 +599,11 @@ pub const InlineParser = struct {
         // Scan inline tokens into the doubly-linked item list.
         var pos: usize = 0;
         var text_start: usize = 0;
+        const sp_tbl = &self.special;
 
         while (pos < text.len) {
+            while (pos < text.len and !sp_tbl[text[pos]]) pos += 1;
+            if (pos >= text.len) break;
             const c = text[pos];
             switch (c) {
                 '\n' => {
@@ -620,7 +680,7 @@ pub const InlineParser = struct {
                     var ebuf: [8]u8 = undefined;
                     if (entities.decode(text[pos..], &ebuf)) |dec| {
                         try self.flushText(text, text_start, pos);
-                        const copy = try self.arena.allocator().dupe(u8, dec.text);
+                        const copy = try self.arenaAlloc().dupe(u8, dec.text);
                         _ = try self.appendItem(.{
                             .kind = .entity,
                             .text = copy,
@@ -636,7 +696,7 @@ pub const InlineParser = struct {
                     if (lex.matchAutolink(text[pos..])) |al| {
                         try self.flushText(text, text_start, pos);
                         const href = if (al.is_email)
-                            try std.fmt.allocPrint(self.arena.allocator(), "mailto:{s}", .{al.inner})
+                            try std.fmt.allocPrint(self.arenaAlloc(), "mailto:{s}", .{al.inner})
                         else
                             al.inner;
                         const sp = self.mapSpan(pos, pos + al.consumed);
@@ -703,7 +763,7 @@ pub const InlineParser = struct {
                         if (ext_wiki.match(text, pos, &self.wikilink_failed)) |wl| {
                             try self.flushText(text, text_start, pos);
                             const sp = self.mapSpan(pos, pos + wl.consumed);
-                            const target = try self.arena.allocator().dupe(u8, wl.target);
+                            const target = try self.arenaAlloc().dupe(u8, wl.target);
                             const wl_ev: ev.Span = .{ .wikilink = .{ .target = target } };
                             _ = try self.appendItem(.{ .kind = .open_span, .span_ev = wl_ev, .src_span = sp });
                             _ = try self.appendItem(.{ .kind = .text, .text = wl.label, .src_span = sp });
@@ -820,7 +880,7 @@ pub const InlineParser = struct {
                 const next_idx = it.next;
                 if (next_idx == none or !isPlainTextItem(self.items.items[next_idx])) {
                     if (first_text.len > 0) {
-                        try gfm_autolinks.emitWithAutolinks(self.arena.allocator(), first_text, first_span, handler);
+                        try gfm_autolinks.emitWithAutolinks(self.arenaAlloc(), first_text, first_span, handler);
                     }
                     cur_idx = next_idx;
                 } else {
@@ -837,7 +897,7 @@ pub const InlineParser = struct {
                         p = pit.next;
                     }
                     if (self.tmp_buf.items.len > 0) {
-                        try gfm_autolinks.emitWithAutolinks(self.arena.allocator(), self.tmp_buf.items, span, handler);
+                        try gfm_autolinks.emitWithAutolinks(self.arenaAlloc(), self.tmp_buf.items, span, handler);
                     }
                     cur_idx = p;
                 }
@@ -953,9 +1013,13 @@ pub const InlineParser = struct {
     }
 
     fn mapSpan(self: *const InlineParser, bstart: usize, bend: usize) ev.SourceSpan {
-        if (self.line_map.items.len == 0) return .{};
-        // Find last line_map entry with buf_start <= bstart.
         const lm = self.line_map.items;
+        if (lm.len == 0) return .{};
+        if (lm.len == 1) {
+            const s = lm[0].src_start + @as(u32, @intCast(bstart));
+            return .{ .start = s, .end = s + @as(u32, @intCast(bend - bstart)) };
+        }
+        // Find last line_map entry with buf_start <= bstart.
         var lo: usize = 0;
         var hi: usize = lm.len;
         while (lo + 1 < hi) {
@@ -1008,6 +1072,7 @@ pub const InlineParser = struct {
             } else {
                 self.backtick_long_failed = text.len;
             }
+            self.backtick_dirty = true;
         }
 
         // Unmatched backticks: emit literally.
@@ -1021,7 +1086,7 @@ pub const InlineParser = struct {
 
     fn normalizeCodeSpan(self: *InlineParser, raw: []const u8) ![]const u8 {
         if (raw.len == 0) return "";
-        const copy = try self.arena.allocator().dupe(u8, raw);
+        const copy = try self.arenaAlloc().dupe(u8, raw);
         // Convert line endings to spaces (§6.1).
         for (copy) |*ch| {
             if (ch.* == '\n') ch.* = ' ';
@@ -1357,11 +1422,11 @@ pub const InlineParser = struct {
         if (i >= text.len or text[i] != ')') return null;
 
         try lex.unescapeInto(self.gpa, &self.tmp_buf, dest.raw);
-        const href = try self.arena.allocator().dupe(u8, self.tmp_buf.items);
+        const href = try self.arenaAlloc().dupe(u8, self.tmp_buf.items);
         var title: []const u8 = "";
         if (raw_title.len > 0) {
             try lex.unescapeInto(self.gpa, &self.tmp_buf, raw_title);
-            title = try self.arena.allocator().dupe(u8, self.tmp_buf.items);
+            title = try self.arenaAlloc().dupe(u8, self.tmp_buf.items);
         }
         return .{ .href = href, .title = title, .end_pos = i + 1 };
     }

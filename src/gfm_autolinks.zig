@@ -1,8 +1,8 @@
 //! GFM §6.9 Extended Autolinks (permissive `www.`, `http://`, `https://`, `mailto:`, `xmpp:`,
 //! and bare email autolinks).
 //!
-//! Runs as a fast O(n) linear scan over emitted `.text` items when `extensions.autolinks` is
-//! enabled and we are not already inside a link span.
+//! Uses a fast trigger scan (only inspecting `'@'`, `':'`, and `'.'` candidates) so normal
+//! prose without URLs or emails incurs near-zero overhead.
 
 const std = @import("std");
 const ev = @import("events.zig");
@@ -14,26 +14,83 @@ pub fn emitWithAutolinks(
     base_span: ev.SourceSpan,
     handler: anytype,
 ) !void {
+    // Fast path: an extended autolink MUST contain '.', ':', or '@'.
+    // Scan straight to the next trigger byte; if none exist, emit the whole slice in one call.
     var pos: usize = 0;
     var text_start: usize = 0;
 
     while (pos < s.len) {
-        if (matchAt(s, pos)) |m| {
-            if (pos > text_start) {
-                try handler.text(.normal, s[text_start..pos], subSpan(base_span, text_start, pos));
+        pos = std.mem.indexOfAnyPos(u8, s, pos, "@:.") orelse break;
+        const c = s[pos];
+
+        // Candidate anchor found at `pos`! Determine candidate start offset `cand_start >= text_start`.
+        var matched: ?struct { start: usize, len: usize, prefix: Prefix } = null;
+
+        if (c == '.') {
+            // Check `www.` ending at `pos` (`pos >= 3` and `s[pos-3..pos+1]` is "www.")
+            if (pos >= text_start + 3 and
+                (s[pos - 3] == 'w' or s[pos - 3] == 'W') and
+                (s[pos - 2] == 'w' or s[pos - 2] == 'W') and
+                (s[pos - 1] == 'w' or s[pos - 1] == 'W') and
+                isUrlLeftBoundary(s, pos - 3))
+            {
+                const st = pos - 3;
+                if (matchWww(s[st..])) |len| {
+                    matched = .{ .start = st, .len = len, .prefix = .http };
+                }
             }
-            const raw = s[pos .. pos + m.len];
+        } else if (c == ':') {
+            // Check `http://`, `https://`, `mailto:`, `xmpp:`
+            if (pos + 2 < s.len and s[pos + 1] == '/' and s[pos + 2] == '/') {
+                if (pos >= text_start + 4 and std.ascii.eqlIgnoreCase(s[pos - 4 .. pos], "http") and isUrlLeftBoundary(s, pos - 4)) {
+                    const st = pos - 4;
+                    if (matchHttpUrl(s[st..], 7)) |len| {
+                        matched = .{ .start = st, .len = len, .prefix = .none };
+                    }
+                } else if (pos >= text_start + 5 and std.ascii.eqlIgnoreCase(s[pos - 5 .. pos], "https") and isUrlLeftBoundary(s, pos - 5)) {
+                    const st = pos - 5;
+                    if (matchHttpUrl(s[st..], 8)) |len| {
+                        matched = .{ .start = st, .len = len, .prefix = .none };
+                    }
+                }
+            } else if (pos >= text_start + 6 and std.ascii.eqlIgnoreCase(s[pos - 6 .. pos], "mailto") and isSchemeLeftBoundary(s, pos - 6)) {
+                const st = pos - 6;
+                if (matchEmailAt(s[pos + 1 ..], false)) |elen| {
+                    matched = .{ .start = st, .len = 7 + elen, .prefix = .none };
+                }
+            } else if (pos >= text_start + 4 and std.ascii.eqlIgnoreCase(s[pos - 4 .. pos], "xmpp") and isSchemeLeftBoundary(s, pos - 4)) {
+                const st = pos - 4;
+                if (matchEmailAt(s[pos + 1 ..], true)) |elen| {
+                    matched = .{ .start = st, .len = 5 + elen, .prefix = .none };
+                }
+            }
+        } else if (c == '@') {
+            // Bare email: scan backward from '@' over valid local-part chars (bounded by `text_start`).
+            var st = pos;
+            while (st > text_start and isEmailLocal(s[st - 1])) st -= 1;
+            if (st < pos and isEmailLeftBoundary(s, st)) {
+                if (matchEmailAt(s[st..], false)) |elen| {
+                    matched = .{ .start = st, .len = elen, .prefix = .mailto };
+                }
+            }
+        }
+
+        if (matched) |m| {
+            if (m.start > text_start) {
+                try handler.text(.normal, s[text_start..m.start], subSpan(base_span, text_start, m.start));
+            }
+            const raw = s[m.start .. m.start + m.len];
             const href = switch (m.prefix) {
                 .none => raw,
                 .http => try std.fmt.allocPrint(arena, "http://{s}", .{raw}),
                 .mailto => try std.fmt.allocPrint(arena, "mailto:{s}", .{raw}),
             };
-            const sp = subSpan(base_span, pos, pos + m.len);
+            const sp = subSpan(base_span, m.start, m.start + m.len);
             const link_ev: ev.Span = .{ .link = .{ .href = href, .autolink = true } };
             try handler.enterSpan(link_ev, sp);
             try handler.text(.normal, raw, sp);
             try handler.leaveSpan(link_ev, sp);
-            pos += m.len;
+            pos = m.start + m.len;
             text_start = pos;
         } else {
             pos += 1;
@@ -52,7 +109,6 @@ fn subSpan(base: ev.SourceSpan, start: usize, end: usize) ev.SourceSpan {
 }
 
 const Prefix = enum { none, http, mailto };
-const Match = struct { len: usize, prefix: Prefix };
 
 fn isUrlLeftBoundary(s: []const u8, pos: usize) bool {
     if (pos == 0) return true;
@@ -71,51 +127,6 @@ fn isSchemeLeftBoundary(s: []const u8, pos: usize) bool {
     if (pos == 0) return true;
     const prev = s[pos - 1];
     return !std.ascii.isAlphanumeric(prev);
-}
-
-fn matchAt(s: []const u8, pos: usize) ?Match {
-    const c = s[pos];
-
-    // 1. www. autolink
-    if ((c == 'w' or c == 'W') and isUrlLeftBoundary(s, pos)) {
-        if (pos + 4 < s.len and std.ascii.eqlIgnoreCase(s[pos .. pos + 4], "www.")) {
-            if (matchWww(s[pos..])) |len| return .{ .len = len, .prefix = .http };
-        }
-    }
-
-    // 2. http:// or https://
-    if ((c == 'h' or c == 'H') and isUrlLeftBoundary(s, pos)) {
-        if (pos + 7 < s.len and std.ascii.eqlIgnoreCase(s[pos .. pos + 7], "http://")) {
-            if (matchHttpUrl(s[pos..], 7)) |len| return .{ .len = len, .prefix = .none };
-        } else if (pos + 8 < s.len and std.ascii.eqlIgnoreCase(s[pos .. pos + 8], "https://")) {
-            if (matchHttpUrl(s[pos..], 8)) |len| return .{ .len = len, .prefix = .none };
-        }
-    }
-
-    // 3. mailto: or xmpp:
-    if ((c == 'm' or c == 'M') and isSchemeLeftBoundary(s, pos)) {
-        if (pos + 7 < s.len and std.ascii.eqlIgnoreCase(s[pos .. pos + 7], "mailto:")) {
-            if (matchEmailAt(s[pos + 7 ..], false)) |elen| {
-                return .{ .len = 7 + elen, .prefix = .none };
-            }
-        }
-    }
-    if ((c == 'x' or c == 'X') and isSchemeLeftBoundary(s, pos)) {
-        if (pos + 5 < s.len and std.ascii.eqlIgnoreCase(s[pos .. pos + 5], "xmpp:")) {
-            if (matchEmailAt(s[pos + 5 ..], true)) |elen| {
-                return .{ .len = 5 + elen, .prefix = .none };
-            }
-        }
-    }
-
-    // 4. Bare email address
-    if (isEmailLocal(c) and isEmailLeftBoundary(s, pos)) {
-        if (matchEmailAt(s[pos..], false)) |elen| {
-            return .{ .len = elen, .prefix = .mailto };
-        }
-    }
-
-    return null;
 }
 
 fn matchWww(s: []const u8) ?usize {
@@ -148,7 +159,6 @@ fn scanDomain(s: []const u8, start: usize, require_dot: bool) ?usize {
         const c = s[i];
         if (c == '.') {
             if (seg_len == 0) break;
-            // Peek ahead: if '.' is NOT followed by a domain char, stop before '.' (trailing period).
             if (i + 1 >= s.len or !isDomainChar(s[i + 1])) break;
             prev_dot = last_dot;
             last_dot = i + 1;
@@ -166,8 +176,6 @@ fn scanDomain(s: []const u8, start: usize, require_dot: bool) ?usize {
     if (i == start or seg_len == 0) return null;
     if (require_dot and dots == 0) return null;
 
-    // Check last two segments for '_':
-    // Last segment is s[last_dot..i]. Second-to-last (if dots >= 1) is s[prev_dot..last_dot - 1].
     if (std.mem.indexOfScalar(u8, s[last_dot..i], '_') != null) return null;
     if (dots >= 1) {
         const second_last = s[prev_dot .. last_dot - 1];
@@ -213,7 +221,6 @@ fn trimUrlEnd(s: []const u8) usize {
                 }
             },
             ';' => {
-                // If preceded by `&` + 1+ ASCII alphanumerics, trim entire entity.
                 var k = end - 1;
                 while (k > 0 and std.ascii.isAlphanumeric(s[k - 1])) k -= 1;
                 if (k > 0 and k < end - 1 and s[k - 1] == '&') {
@@ -234,7 +241,6 @@ fn matchEmailAt(s: []const u8, allow_xmpp_resource: bool) ?usize {
     if (i == 0 or i >= s.len or s[i] != '@') return null;
     i += 1;
 
-    // Domain: labels of [A-Za-z0-9_-] separated by '.', at least one '.', last char not '-' or '_'.
     const dom_start = i;
     var dots: usize = 0;
     var seg_len: usize = 0;
@@ -242,7 +248,6 @@ fn matchEmailAt(s: []const u8, allow_xmpp_resource: bool) ?usize {
         const c = s[i];
         if (c == '.') {
             if (seg_len == 0) break;
-            // Peek ahead: stop before trailing '.' if not followed by domain char.
             if (i + 1 >= s.len or !isEmailDomainChar(s[i + 1])) break;
             dots += 1;
             seg_len = 0;
@@ -256,7 +261,6 @@ fn matchEmailAt(s: []const u8, allow_xmpp_resource: bool) ?usize {
     }
     if (i == dom_start or dots == 0 or seg_len == 0) return null;
     if (s[i - 1] == '-' or s[i - 1] == '_') return null;
-    // If followed immediately by '@' (like `a@b.c@`), not a valid email.
     if (i < s.len and s[i] == '@') return null;
 
     if (allow_xmpp_resource and i < s.len and s[i] == '/') {
@@ -265,7 +269,6 @@ fn matchEmailAt(s: []const u8, allow_xmpp_resource: bool) ?usize {
         while (j < s.len and (std.ascii.isAlphanumeric(s[j]) or s[j] == '@' or s[j] == '.' or s[j] == '_' or s[j] == '+' or s[j] == '-')) {
             j += 1;
         }
-        // Trim trailing '.' from xmpp resource.
         while (j > rstart and s[j - 1] == '.') j -= 1;
         if (j > rstart) i = j;
     }
