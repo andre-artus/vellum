@@ -96,7 +96,8 @@ pub const Block = union(enum) {
     document,
     front_matter: struct { kind: FrontMatterKind, raw: []const u8 },
     block_quote,
-    callout: struct { kind_name: []const u8, foldable: u8 = 0 }, // 0=none, '+'=open, '-'=closed
+    callout: struct { kind_name: []const u8, foldable: u8 = 0, attrs: []const u8 = "" }, // 0=none, '+'=open, '-'=closed
+    callout_title,
     list: struct {
         kind: ListKind,
         tight: bool,
@@ -132,6 +133,7 @@ pub const Block = union(enum) {
     footnote_def: struct {
         label: []const u8,
         index: u32, // 1-based reference order
+        ref_count: u32 = 1,
     },
 };
 
@@ -158,6 +160,7 @@ pub const Span = union(enum) {
     footnote_ref: struct {
         label: []const u8,
         index: u32, // 1-based reference order
+        ref_num: u32 = 1, // 1-based occurrence count of this footnote
     },
 };
 

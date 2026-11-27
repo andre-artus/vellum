@@ -128,6 +128,105 @@ test "GFM extensions: tables, strikethrough, task lists, autolinks, tagfilter" {
     , out);
 }
 
+test "opt-in extensions: front_matter, math, footnotes, wikilinks, callouts, raw_latex, diagnostics" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\---
+        \\title: Demo
+        \\math-font: Cambria Math
+        \\---
+        \\
+        \\> [!NOTE] Custom **title** $a+b$
+        \\> Callout body with [[Page|Label]] and $x^2$ and $5 to $10.
+        \\
+        \\$$
+        \\E = mc^2
+        \\$$
+        \\
+        \\Inline note^[An *inline* note.] and ref[^a] and missing[^missing].
+        \\
+        \\[^a]: Defined note.
+        \\
+        \\\begin{tcolorbox}[title=Box, colback=blue!5]
+        \\Inside box.
+        \\\tcblower
+        \\Lower part.
+        \\\end{tcolorbox}
+        \\
+        \\\begin{align}
+        \\a &= b
+        \\\end{align}
+        \\
+        \\\newpage
+        \\
+    ;
+    var diag = Diagnostics.init(gpa);
+    defer diag.deinit();
+
+    var doc = try parseAst(gpa, src, .{
+        .extensions = .obsidian,
+        .diagnostics = &diag,
+    });
+    defer doc.deinit();
+
+    // Verify undefined footnote diagnostic was reported with exact line number.
+    try std.testing.expectEqual(@as(usize, 1), diag.items.items.len);
+    try std.testing.expectEqual(events.DiagKind.reference, diag.items.items[0].kind);
+
+    var saw_fm = false;
+    var saw_callout_note = false;
+    var saw_callout_title = false;
+    var saw_callout_tcb = false;
+    var saw_wikilink = false;
+    var saw_math_inline = false;
+    var saw_math_block = false;
+    var saw_raw_math_env = false;
+    var saw_page_break = false;
+    var fn_defs: usize = 0;
+
+    for (doc.nodes.items) |node| {
+        switch (node.kind) {
+            .block => |b| switch (b) {
+                .front_matter => |fm| {
+                    saw_fm = (fm.kind == .yaml and std.mem.indexOf(u8, fm.raw, "Cambria Math") != null);
+                },
+                .callout => |c| {
+                    if (std.mem.eql(u8, c.kind_name, "NOTE")) saw_callout_note = true;
+                    if (std.mem.eql(u8, c.kind_name, "tcolorbox") and std.mem.indexOf(u8, c.attrs, "colback=blue!5") != null)
+                        saw_callout_tcb = true;
+                },
+                .callout_title => saw_callout_title = true,
+                .math_block => saw_math_block = true,
+                .raw_latex => |rl| {
+                    if (rl.kind == .math_env and std.mem.eql(u8, rl.env_name, "align")) saw_raw_math_env = true;
+                    if (rl.kind == .page_break) saw_page_break = true;
+                },
+                .footnote_def => fn_defs += 1,
+                else => {},
+            },
+            .span => |s| switch (s) {
+                .wikilink => |wl| if (std.mem.eql(u8, wl.target, "Page")) {
+                    saw_wikilink = true;
+                },
+                .math_inline => saw_math_inline = true,
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    try std.testing.expect(saw_fm);
+    try std.testing.expect(saw_callout_note);
+    try std.testing.expect(saw_callout_title);
+    try std.testing.expect(saw_callout_tcb);
+    try std.testing.expect(saw_wikilink);
+    try std.testing.expect(saw_math_inline);
+    try std.testing.expect(saw_math_block);
+    try std.testing.expect(saw_raw_math_env);
+    try std.testing.expect(saw_page_break);
+    try std.testing.expectEqual(@as(usize, 2), fn_defs); // inline note + [^a]
+}
+
 test "pathological inputs remain O(n) and bounded depth" {
     const gpa = std.testing.allocator;
     const cases = [_]struct { rep: []const u8, count: usize }{

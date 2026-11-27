@@ -8,12 +8,19 @@ const std = @import("std");
 const ev = @import("events.zig");
 const lex = @import("lex.zig");
 const uni = @import("unicode.zig");
+const ext_fm = @import("ext/frontmatter.zig");
+const ext_math = @import("ext/math.zig");
+const ext_callouts = @import("ext/callouts.zig");
+const ext_latex = @import("ext/raw_latex.zig");
+const ext_fn = @import("ext/footnotes.zig");
 
 pub const none: u32 = std.math.maxInt(u32);
 
 pub const BlockKind = enum(u8) {
     document,
     block_quote,
+    callout,
+    callout_title,
     list,
     list_item,
     thematic_break,
@@ -24,6 +31,9 @@ pub const BlockKind = enum(u8) {
     html_block,
     paragraph,
     table,
+    math_block,
+    raw_latex,
+    footnote_def,
 };
 
 /// A single line slice belonging to a leaf block, preserving exact source offsets plus
@@ -82,6 +92,16 @@ pub const BlockNode = struct {
     // GFM Table:
     table_align_first: u32 = 0,
     table_cols: u16 = 0,
+
+    // Opt-in extensions (`src/ext/`):
+    callout_kind_name: []const u8 = "",
+    callout_attrs: []const u8 = "",
+    callout_foldable: u8 = 0,
+    raw_latex_kind: ev.RawLatexKind = .other,
+    raw_latex_env: []const u8 = "",
+    raw_latex_depth: u16 = 0,
+    footnote_label: []const u8 = "",
+    footnote_saw_blank: bool = false,
 };
 
 pub const BlockTree = struct {
@@ -91,6 +111,8 @@ pub const BlockTree = struct {
     lines: std.ArrayList(LineSlice) = .empty,
     link_refs: std.StringHashMapUnmanaged(LinkRef) = .empty,
     table_alignments: std.ArrayList(ev.Align) = .empty,
+    front_matter: ?ext_fm.Result = null,
+    footnote_defs: std.StringHashMapUnmanaged(u32) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) BlockTree {
         return .{ .gpa = gpa, .arena = .init(gpa) };
@@ -101,6 +123,7 @@ pub const BlockTree = struct {
         self.lines.deinit(self.gpa);
         self.link_refs.deinit(self.gpa);
         self.table_alignments.deinit(self.gpa);
+        self.footnote_defs.deinit(self.gpa);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -238,6 +261,15 @@ pub fn parseBlocks(gpa: std.mem.Allocator, src: []const u8, options: ev.Options)
 
     var pos: usize = 0;
     var line_num: u32 = 1;
+    if (options.extensions.front_matter) {
+        if (ext_fm.scan(src, options.diagnostics)) |fm| {
+            p.tree.front_matter = fm;
+            for (src[0..fm.body_start]) |ch| if (ch == '\n') {
+                line_num += 1;
+            };
+            pos = fm.body_start;
+        }
+    }
     while (pos < src.len) : (line_num += 1) {
         const line_start = pos;
         var i = pos;
@@ -273,6 +305,7 @@ pub fn parseBlocks(gpa: std.mem.Allocator, src: []const u8, options: ev.Options)
     // Determine tight vs loose for all list nodes.
     p.computeListTightness();
     if (options.extensions.task_lists) p.detectTaskListItems();
+    if (options.extensions.callouts) try p.detectCallouts();
 
     return p.tree;
 }
@@ -295,7 +328,7 @@ const Parser = struct {
 
     fn canContain(parent: BlockKind, child: BlockKind) bool {
         return switch (parent) {
-            .document, .block_quote, .list_item => child != .list_item,
+            .document, .block_quote, .callout, .list_item, .footnote_def => child != .list_item,
             .list => child == .list_item,
             else => false,
         };
@@ -433,6 +466,37 @@ const Parser = struct {
                         break;
                     }
                 },
+                .footnote_def => {
+                    if (cur.blank) {
+                        child.footnote_saw_blank = true;
+                        cur.advanceNextNonspace();
+                    } else if (cur.indent >= 4) {
+                        child.footnote_saw_blank = false;
+                        cur.advanceColumns(4);
+                    } else {
+                        all_matched = false;
+                        break;
+                    }
+                },
+                .math_block => {
+                    const rest = cur.line[cur.pos..];
+                    if (ext_math.isClosingDisplayLine(rest)) {
+                        const t = std.mem.trimEnd(u8, rest, " \t");
+                        const before = std.mem.trimEnd(u8, t[0 .. t.len - 2], " \t");
+                        if (before.len > 0) {
+                            const base = cur.line_start + @as(u32, @intCast(cur.pos));
+                            try self.addLineToLeaf(last_child, .{
+                                .start = base,
+                                .end = base + @as(u32, @intCast(before.len)),
+                                .has_nl = true,
+                            });
+                        }
+                        try self.finalize(last_child, cur.line_end, line_num);
+                        self.tip = self.node(last_child).parent;
+                        return;
+                    }
+                },
+                .raw_latex => {},
                 .indented_code => {
                     if (cur.indent >= 4) {
                         cur.advanceColumns(4);
@@ -507,7 +571,9 @@ const Parser = struct {
         while (self.node(container).kind != .indented_code and
             self.node(container).kind != .fenced_code and
             self.node(container).kind != .html_block and
-            self.node(container).kind != .table)
+            self.node(container).kind != .table and
+            self.node(container).kind != .math_block and
+            self.node(container).kind != .raw_latex)
         {
             cur.findNextNonspace();
             const indented = cur.indent >= 4;
@@ -515,6 +581,102 @@ const Parser = struct {
             if (!indented and !cur.blank) {
                 const rest = cur.line[cur.first_nonspace..];
                 const ch = rest[0];
+
+                // 0. Opt-in: Footnote definition `[^label]: ...`
+                const at_doc_top = container == 0 or
+                    (self.node(container).kind == .paragraph and self.node(container).parent == 0);
+                if (self.options.extensions.footnotes and ch == '[' and at_doc_top) {
+                    if (ext_fn.matchDefStart(rest)) |def| {
+                        if (!unmatched_closed) {
+                            try self.closeUnmatchedBlocks(last_matched_container, cur.line_start, line_num);
+                            unmatched_closed = true;
+                        }
+                        cur.advanceNextNonspace();
+                        cur.advanceBytes(def.marker_len);
+                        cur.findNextNonspace();
+                        cur.advanceNextNonspace();
+                        const fn_idx = try self.appendChild(container, .{
+                            .kind = .footnote_def,
+                            .footnote_label = def.label,
+                            .source = .{ .start = cur.line_start, .end = cur.line_end },
+                            .start_line = line_num,
+                        }, cur.line_start, line_num);
+                        const gop = try self.tree.footnote_defs.getOrPut(self.gpa, def.label);
+                        if (!gop.found_existing) gop.value_ptr.* = fn_idx;
+                        container = fn_idx;
+                        continue;
+                    }
+                }
+
+                // 0b. Opt-in: Pandoc multi-line display math `$$ ... $$`
+                if (self.options.extensions.math and ch == '$' and ext_math.isOpeningDisplayLine(rest)) {
+                    if (hasClosingDisplayMath(self.src, cur.line_end)) {
+                        if (!unmatched_closed) {
+                            try self.closeUnmatchedBlocks(last_matched_container, cur.line_start, line_num);
+                            unmatched_closed = true;
+                        }
+                        const base = cur.line_start + @as(u32, @intCast(cur.first_nonspace));
+                        const mb = try self.appendChild(container, .{
+                            .kind = .math_block,
+                            .source = .{ .start = base, .end = cur.line_end },
+                            .start_line = line_num,
+                        }, cur.line_start, line_num);
+                        const after = std.mem.trim(u8, rest[2..], " \t");
+                        if (after.len > 0) {
+                            const off = @intFromPtr(after.ptr) - @intFromPtr(self.src.ptr);
+                            try self.addLineToLeaf(mb, .{
+                                .start = @intCast(off),
+                                .end = @intCast(off + after.len),
+                                .has_nl = true,
+                            });
+                        }
+                        self.updateBlankTracking(mb, last_matched_container, false, line_num);
+                        return;
+                    }
+                }
+
+                // 0c. Opt-in: Pandoc raw LaTeX (`\begin{env}...\end{env}` or `\newpage`)
+                if (self.options.extensions.raw_latex and ch == '\\') {
+                    if (ext_latex.matchEnvStart(rest)) |env_name| {
+                        if (ext_latex.hasMatchingEnvEnd(self.src, cur.line_start, env_name)) {
+                            if (!unmatched_closed) {
+                                try self.closeUnmatchedBlocks(last_matched_container, cur.line_start, line_num);
+                                unmatched_closed = true;
+                            }
+                            container = try self.appendChild(container, .{
+                                .kind = .raw_latex,
+                                .raw_latex_kind = ext_latex.classifyEnv(env_name),
+                                .raw_latex_env = env_name,
+                                .raw_latex_depth = 0,
+                                .source = .{ .start = cur.line_start + @as(u32, @intCast(cur.pos)), .end = cur.line_end },
+                                .start_line = line_num,
+                            }, cur.line_start, line_num);
+                            break;
+                        } else if (self.options.diagnostics) |d| {
+                            d.add(self.src, .unclosed, .{ .start = cur.line_start, .end = cur.line_end }, "Unclosed LaTeX environment '\\begin{{{s}}}'", .{env_name});
+                        }
+                    } else if (ext_latex.isPageCommandLine(rest)) {
+                        if (!unmatched_closed) {
+                            try self.closeUnmatchedBlocks(last_matched_container, cur.line_start, line_num);
+                            unmatched_closed = true;
+                        }
+                        const rl = try self.appendChild(container, .{
+                            .kind = .raw_latex,
+                            .raw_latex_kind = .page_break,
+                            .source = .{ .start = cur.line_start + @as(u32, @intCast(cur.first_nonspace)), .end = cur.line_end },
+                            .start_line = line_num,
+                        }, cur.line_start, line_num);
+                        try self.addLineToLeaf(rl, .{
+                            .start = cur.line_start + @as(u32, @intCast(cur.first_nonspace)),
+                            .end = cur.line_start + @as(u32, @intCast(cur.line.len)),
+                            .has_nl = cur.has_nl,
+                        });
+                        try self.finalize(rl, cur.line_end, line_num);
+                        self.tip = self.node(rl).parent;
+                        self.updateBlankTracking(rl, last_matched_container, false, line_num);
+                        return;
+                    }
+                }
 
                 // 1. Block quote
                 if (ch == '>' and self.depth < self.options.max_depth) {
@@ -784,7 +946,7 @@ const Parser = struct {
         }
 
         switch (self.node(container).kind) {
-            .indented_code, .fenced_code => {
+            .indented_code, .fenced_code, .math_block => {
                 try self.addLineToLeaf(container, .{
                     .start = cur.line_start + @as(u32, @intCast(cur.pos)),
                     .end = cur.line_start + @as(u32, @intCast(cur.line.len)),
@@ -792,6 +954,25 @@ const Parser = struct {
                     .has_nl = cur.has_nl,
                 });
                 self.updateBlankTracking(container, last_matched_container, cur.blank, line_num);
+            },
+            .raw_latex => {
+                const rest = cur.line[cur.pos..];
+                try self.addLineToLeaf(container, .{
+                    .start = cur.line_start + @as(u32, @intCast(cur.pos)),
+                    .end = cur.line_start + @as(u32, @intCast(cur.line.len)),
+                    .prefix_spaces = if (cur.partially_consumed_tab) cur.tab_spaces_left else 0,
+                    .has_nl = cur.has_nl,
+                });
+                const delta = ext_latex.envLineDelta(rest, self.node(container).raw_latex_env);
+                const new_depth = self.node(container).raw_latex_depth + @as(u16, @intCast(delta.begins));
+                if (delta.ends >= new_depth) {
+                    self.node(container).raw_latex_depth = 0;
+                    try self.finalize(container, cur.line_end, line_num);
+                    self.tip = self.node(container).parent;
+                } else {
+                    self.node(container).raw_latex_depth = new_depth - @as(u16, @intCast(delta.ends));
+                }
+                self.updateBlankTracking(container, last_matched_container, false, line_num);
             },
             .html_block => {
                 const rest = cur.line[cur.pos..];
@@ -959,6 +1140,60 @@ const Parser = struct {
         }
     }
 
+    fn detectCallouts(self: *Parser) !void {
+        const count = self.tree.nodes.items.len;
+        for (0..count) |idx| {
+            if (self.tree.nodes.items[idx].kind != .block_quote) continue;
+            const first_child = self.tree.nodes.items[idx].first_child;
+            if (first_child == none or self.tree.nodes.items[first_child].kind != .paragraph) continue;
+            const para = &self.tree.nodes.items[first_child];
+            if (para.line_len == 0) continue;
+            const first_ls = self.tree.lines.items[para.line_first];
+            const first_line = self.src[first_ls.start..first_ls.end];
+            const hdr = ext_callouts.parseHeader(first_line) orelse continue;
+
+            self.tree.nodes.items[idx].kind = .callout;
+            self.tree.nodes.items[idx].callout_kind_name = hdr.kind_name;
+            self.tree.nodes.items[idx].callout_attrs = hdr.attrs;
+            self.tree.nodes.items[idx].callout_foldable = hdr.foldable;
+
+            // Remove the header line from the paragraph.
+            para.line_first += 1;
+            para.line_len -= 1;
+            const para_next = para.next_sibling;
+            const drop_para = (para.line_len == 0);
+
+            if (drop_para) {
+                self.tree.nodes.items[idx].first_child = para_next;
+                if (para_next == none) self.tree.nodes.items[idx].last_child = none;
+            }
+
+            if (hdr.title_end > hdr.title_start) {
+                const title_line_idx: u32 = @intCast(self.tree.lines.items.len);
+                const t_start = first_ls.start + @as(u32, @intCast(hdr.title_start));
+                const t_end = first_ls.start + @as(u32, @intCast(hdr.title_end));
+                try self.tree.lines.append(self.gpa, .{
+                    .start = t_start,
+                    .end = t_end,
+                    .has_nl = false,
+                });
+                const title_idx: u32 = @intCast(self.tree.nodes.items.len);
+                const old_first = self.tree.nodes.items[idx].first_child;
+                try self.tree.nodes.append(self.gpa, .{
+                    .kind = .callout_title,
+                    .open = false,
+                    .parent = @intCast(idx),
+                    .next_sibling = old_first,
+                    .source = .{ .start = t_start, .end = t_end },
+                    .line_first = title_line_idx,
+                    .line_len = 1,
+                });
+                self.tree.nodes.items[idx].first_child = title_idx;
+                if (old_first == none) self.tree.nodes.items[idx].last_child = title_idx;
+            }
+        }
+    }
+
     fn detectTaskListItems(self: *Parser) void {
         for (self.tree.nodes.items) |*n| {
             if (n.kind != .list_item or n.first_child == none) continue;
@@ -994,6 +1229,21 @@ const Parser = struct {
 // ---------------------------------------------------------------------------
 // Block-start matchers
 // ---------------------------------------------------------------------------
+
+fn hasClosingDisplayMath(src: []const u8, start: usize) bool {
+    var pos = start;
+    while (pos < src.len) {
+        const nl = std.mem.indexOfScalarPos(u8, src, pos, '\n') orelse src.len;
+        var line = std.mem.trim(u8, src[pos..nl], " \t\r");
+        while (line.len > 0 and line[0] == '>') line = std.mem.trimStart(u8, line[1..], " \t");
+        if (line.len == 0) return false; // blank line terminates paragraph
+        if (ext_math.isClosingDisplayLine(line)) return true;
+        if (std.mem.indexOf(u8, line, "$$") != null) return false;
+        if (nl >= src.len) break;
+        pos = nl + 1;
+    }
+    return false;
+}
 
 fn isBlankSlice(s: []const u8) bool {
     for (s) |c| if (c != ' ' and c != '\t') return false;

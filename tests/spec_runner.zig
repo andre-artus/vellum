@@ -143,7 +143,10 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.indexOf(u8, header, "autolink") != null) ext.autolinks = true;
             if (std.mem.indexOf(u8, header, "tagfilter") != null) ext.tagfilter = true;
             if (std.mem.indexOf(u8, header, "tasklist") != null) ext.task_lists = true;
-            if (header.len == 0) ext = .gfm;
+            if (header.len == 0) {
+                ext = .gfm;
+                ext.footnotes = true;
+            }
 
             g_total += 1;
             const got = try vellum.renderHtml(gpa, md_in, .{ .extensions = ext });

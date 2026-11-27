@@ -102,7 +102,11 @@ pub const Builder = struct {
 fn dupeBlock(a: std.mem.Allocator, b: ev.Block) !ev.Block {
     return switch (b) {
         .front_matter => |fm| .{ .front_matter = .{ .kind = fm.kind, .raw = try a.dupe(u8, fm.raw) } },
-        .callout => |c| .{ .callout = .{ .kind_name = try a.dupe(u8, c.kind_name), .foldable = c.foldable } },
+        .callout => |c| .{ .callout = .{
+            .kind_name = try a.dupe(u8, c.kind_name),
+            .foldable = c.foldable,
+            .attrs = try a.dupe(u8, c.attrs),
+        } },
         .code_block => |cb| .{ .code_block = .{
             .fenced = cb.fenced,
             .fence_char = cb.fence_char,

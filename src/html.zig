@@ -16,6 +16,8 @@ pub const Renderer = struct {
     tagfilter: bool = false,
     /// Pending GFM task list checkbox to emit at start of first paragraph (loose) or right after `<li>` (tight).
     pending_task: ?bool = null,
+    /// Footnote section open state (`<section class="footnotes" data-footnotes><ol>`).
+    footnotes_open: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, tagfilter: bool) Renderer {
         return .{ .gpa = gpa, .tagfilter = tagfilter };
@@ -61,6 +63,10 @@ pub const Renderer = struct {
                 try self.writeEscaped(c.kind_name);
                 try self.write("\">\n");
                 try self.tight_stack.append(self.gpa, false);
+            },
+            .callout_title => {
+                try self.ensureNewline();
+                try self.write("<div class=\"callout-title\">");
             },
             .list => |l| {
                 try self.ensureNewline();
@@ -143,10 +149,15 @@ pub const Renderer = struct {
                 try self.writeByte('>');
             },
             .footnote_def => |fd| {
+                if (!self.footnotes_open) {
+                    try self.ensureNewline();
+                    try self.write("<section class=\"footnotes\" data-footnotes>\n<ol>\n");
+                    self.footnotes_open = true;
+                }
                 try self.ensureNewline();
-                var buf: [64]u8 = undefined;
-                const s = std.fmt.bufPrint(&buf, "<div class=\"footnote\" id=\"fn-{d}\">\n", .{fd.index}) catch unreachable;
-                try self.write(s);
+                try self.write("<li id=\"fn-");
+                try self.writeHref(fd.label);
+                try self.write("\">\n");
                 try self.tight_stack.append(self.gpa, false);
             },
         }
@@ -154,7 +165,15 @@ pub const Renderer = struct {
 
     pub fn leaveBlock(self: *Renderer, block: ev.Block, _: ev.SourceSpan) !void {
         switch (block) {
-            .document, .front_matter, .thematic_break => {},
+            .document => {
+                if (self.footnotes_open) {
+                    try self.ensureNewline();
+                    try self.write("</ol>\n</section>\n");
+                    self.footnotes_open = false;
+                }
+            },
+            .front_matter, .thematic_break => {},
+            .callout_title => try self.write("</div>\n"),
             .block_quote, .callout => {
                 if (self.tight_stack.items.len > 0) _ = self.tight_stack.pop();
                 try self.ensureNewline();
@@ -182,10 +201,48 @@ pub const Renderer = struct {
             .table_body => try self.write("</tbody>\n"),
             .table_row => try self.write("</tr>\n"),
             .table_cell => |cell| try self.write(if (cell.header) "</th>\n" else "</td>\n"),
-            .footnote_def => {
+            .footnote_def => |fd| {
                 if (self.tight_stack.items.len > 0) _ = self.tight_stack.pop();
-                try self.ensureNewline();
-                try self.write("</div>\n");
+                // GFM convention: if last emitted block inside footnote was `</p>\n`, place backrefs
+                // inside that closing `</p>` preceded by a space; otherwise emit on their own line.
+                const ends_p = std.mem.endsWith(u8, self.out.items, "</p>\n");
+                if (ends_p) {
+                    self.out.items.len -= "</p>\n".len;
+                    try self.writeByte(' ');
+                } else {
+                    try self.ensureNewline();
+                }
+                var k: u32 = 1;
+                while (k <= fd.ref_count) : (k += 1) {
+                    if (k > 1) try self.writeByte(' ');
+                    try self.write("<a href=\"#fnref-");
+                    try self.writeHref(fd.label);
+                    if (k > 1) {
+                        var kb: [16]u8 = undefined;
+                        try self.write(std.fmt.bufPrint(&kb, "-{d}", .{k}) catch unreachable);
+                    }
+                    try self.write("\" class=\"footnote-backref\" data-footnote-backref data-footnote-backref-idx=\"");
+                    var ib: [32]u8 = undefined;
+                    const idx_s = if (k > 1)
+                        std.fmt.bufPrint(&ib, "{d}-{d}", .{ fd.index, k }) catch unreachable
+                    else
+                        std.fmt.bufPrint(&ib, "{d}", .{fd.index}) catch unreachable;
+                    try self.write(idx_s);
+                    try self.write("\" aria-label=\"Back to reference ");
+                    try self.write(idx_s);
+                    try self.write("\">\u{21A9}");
+                    if (k > 1) {
+                        var sb: [48]u8 = undefined;
+                        try self.write(std.fmt.bufPrint(&sb, "<sup class=\"footnote-ref\">{d}</sup>", .{k}) catch unreachable);
+                    }
+                    try self.write("</a>");
+                }
+                if (ends_p) {
+                    try self.write("</p>\n");
+                } else {
+                    try self.writeByte('\n');
+                }
+                try self.write("</li>\n");
             },
         }
     }
@@ -225,8 +282,16 @@ pub const Renderer = struct {
             .math_inline => try self.write("<span class=\"math-inline\">"),
             .math_display => try self.write("<span class=\"math-display\">"),
             .footnote_ref => |fr| {
-                var buf: [64]u8 = undefined;
-                const s = std.fmt.bufPrint(&buf, "<sup class=\"footnote-ref\"><a href=\"#fn-{d}\">{d}</a></sup>", .{ fr.index, fr.index }) catch unreachable;
+                try self.write("<sup class=\"footnote-ref\"><a href=\"#fn-");
+                try self.writeHref(fr.label);
+                try self.write("\" id=\"fnref-");
+                try self.writeHref(fr.label);
+                if (fr.ref_num > 1) {
+                    var rb: [16]u8 = undefined;
+                    try self.write(std.fmt.bufPrint(&rb, "-{d}", .{fr.ref_num}) catch unreachable);
+                }
+                var ib: [32]u8 = undefined;
+                const s = std.fmt.bufPrint(&ib, "\" data-footnote-ref>{d}</a></sup>", .{fr.index}) catch unreachable;
                 try self.write(s);
             },
         }

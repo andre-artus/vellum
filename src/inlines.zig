@@ -12,6 +12,10 @@ const entities = @import("entities.zig");
 const gfm_autolinks = @import("gfm_autolinks.zig");
 const lex = @import("lex.zig");
 const uni = @import("unicode.zig");
+const ext_math = @import("ext/math.zig");
+const ext_wiki = @import("ext/wikilinks.zig");
+const ext_latex = @import("ext/raw_latex.zig");
+const ext_fn = @import("ext/footnotes.zig");
 
 const none: u32 = std.math.maxInt(u32);
 
@@ -19,6 +23,7 @@ const ItemKind = enum(u8) {
     text,
     code,
     html,
+    math,
     entity,
     soft_break,
     hard_break,
@@ -66,6 +71,14 @@ const LineMap = struct {
     src_start: u32,
 };
 
+const RefFootnote = struct {
+    label: []const u8,
+    node_idx: u32,
+    inline_content: []const u8 = "",
+    inline_span: ev.SourceSpan = .{},
+    ref_count: u32 = 0,
+};
+
 pub const InlineParser = struct {
     gpa: std.mem.Allocator,
     src: []const u8,
@@ -81,15 +94,25 @@ pub const InlineParser = struct {
     delims: std.ArrayList(Delim) = .empty,
     brackets: std.ArrayList(Bracket) = .empty,
     arena: std.heap.ArenaAllocator,
+    fn_arena: std.heap.ArenaAllocator,
     tmp_buf: std.ArrayList(u8) = .empty,
     label_buf: std.ArrayList(u8) = .empty,
     table_cells: std.ArrayList(blocks.TableCellSlice) = .empty,
     cell_unesc: std.ArrayList(u8) = .empty,
 
+    // Document-scoped footnote tracking (referenced order):
+    ref_footnotes: std.ArrayList(RefFootnote) = .empty,
+    ref_footnote_map: std.StringHashMapUnmanaged(u32) = .empty,
+    inline_fn_counter: u32 = 0,
+    is_subdoc: bool = false,
+
     // O(n) failure-position caches per block:
     backtick_failed: [64]usize = @splat(0),
     backtick_long_failed: usize = 0,
     html_failed: [6]usize = @splat(0), // 0=open, 1=close, 2=comment, 3=pi, 4=decl, 5=cdata
+    math_failed_single: usize = 0,
+    math_failed_double: usize = 0,
+    wikilink_failed: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, src: []const u8, tree: *const blocks.BlockTree, options: ev.Options) InlineParser {
         return .{
@@ -98,6 +121,7 @@ pub const InlineParser = struct {
             .tree = tree,
             .options = options,
             .arena = .init(gpa),
+            .fn_arena = .init(gpa),
         };
     }
 
@@ -111,7 +135,10 @@ pub const InlineParser = struct {
         self.label_buf.deinit(self.gpa);
         self.table_cells.deinit(self.gpa);
         self.cell_unesc.deinit(self.gpa);
+        self.ref_footnotes.deinit(self.gpa);
+        self.ref_footnote_map.deinit(self.gpa);
         self.arena.deinit();
+        self.fn_arena.deinit();
     }
 
     /// Walks the block tree and streams all block, inline span, and text events to `handler`.
@@ -123,14 +150,39 @@ pub const InlineParser = struct {
         const n = self.tree.nodes.items[idx];
         switch (n.kind) {
             .document => {
-                try handler.enterBlock(.document, n.source);
+                if (!self.is_subdoc) try handler.enterBlock(.document, n.source);
+                if (!self.is_subdoc) {
+                    if (self.tree.front_matter) |fm| {
+                        const fm_blk: ev.Block = .{ .front_matter = .{ .kind = fm.kind, .raw = fm.raw } };
+                        try handler.enterBlock(fm_blk, fm.span);
+                        try handler.leaveBlock(fm_blk, fm.span);
+                    }
+                }
                 try self.emitChildren(idx, handler);
-                try handler.leaveBlock(.document, n.source);
+                if (!self.is_subdoc) {
+                    try self.emitReferencedFootnotes(handler);
+                    try handler.leaveBlock(.document, n.source);
+                }
             },
             .block_quote => {
                 try handler.enterBlock(.block_quote, n.source);
                 try self.emitChildren(idx, handler);
                 try handler.leaveBlock(.block_quote, n.source);
+            },
+            .callout => {
+                const blk: ev.Block = .{ .callout = .{
+                    .kind_name = n.callout_kind_name,
+                    .foldable = n.callout_foldable,
+                    .attrs = n.callout_attrs,
+                } };
+                try handler.enterBlock(blk, n.source);
+                try self.emitChildren(idx, handler);
+                try handler.leaveBlock(blk, n.source);
+            },
+            .callout_title => {
+                try handler.enterBlock(.callout_title, n.source);
+                try self.parseAndEmitInlines(idx, false, handler);
+                try handler.leaveBlock(.callout_title, n.source);
             },
             .list => {
                 const blk: ev.Block = .{ .list = .{
@@ -202,7 +254,128 @@ pub const InlineParser = struct {
             .table => {
                 try self.emitTable(idx, handler);
             },
+            .math_block => {
+                try handler.enterBlock(.math_block, n.source);
+                try self.emitVerbatimLines(idx, .math, true, handler);
+                try handler.leaveBlock(.math_block, n.source);
+            },
+            .raw_latex => {
+                if (n.raw_latex_kind == .tcolorbox) {
+                    try self.emitTcolorbox(idx, handler);
+                } else {
+                    const blk: ev.Block = .{ .raw_latex = .{
+                        .kind = n.raw_latex_kind,
+                        .env_name = n.raw_latex_env,
+                    } };
+                    try handler.enterBlock(blk, n.source);
+                    try self.emitVerbatimLines(idx, .code, true, handler);
+                    try handler.leaveBlock(blk, n.source);
+                }
+            },
+            .footnote_def => {
+                // Footnote definitions are emitted at document end in reference order.
+            },
         }
+    }
+
+    fn emitReferencedFootnotes(self: *InlineParser, handler: anytype) anyerror!void {
+        var fi: usize = 0;
+        while (fi < self.ref_footnotes.items.len) : (fi += 1) {
+            const rf = self.ref_footnotes.items[fi];
+            const span = if (rf.node_idx != none) self.tree.nodes.items[rf.node_idx].source else rf.inline_span;
+            const blk: ev.Block = .{ .footnote_def = .{
+                .label = rf.label,
+                .index = @intCast(fi + 1),
+                .ref_count = rf.ref_count,
+            } };
+            try handler.enterBlock(blk, span);
+            if (rf.node_idx != none) {
+                try self.emitChildren(rf.node_idx, handler);
+            } else {
+                try handler.enterBlock(.paragraph, span);
+                try self.parseAndEmitSingleSlice(rf.inline_content, span.start, handler);
+                try handler.leaveBlock(.paragraph, span);
+            }
+            try handler.leaveBlock(blk, span);
+        }
+    }
+
+    fn emitTcolorbox(self: *InlineParser, idx: u32, handler: anytype) anyerror!void {
+        const n = self.tree.nodes.items[idx];
+        const lines = self.tree.nodeLines(idx);
+        if (lines.len == 0) return;
+
+        const first_line = self.src[lines[0].start..lines[0].end];
+        const hdr = ext_latex.parseTcolorboxHeader(first_line);
+
+        var attrs_buf: std.ArrayList(u8) = .empty;
+        defer attrs_buf.deinit(self.gpa);
+        if (hdr.colback.len > 0) {
+            try attrs_buf.appendSlice(self.gpa, "colback=");
+            try attrs_buf.appendSlice(self.gpa, hdr.colback);
+        }
+        if (hdr.colframe.len > 0) {
+            if (attrs_buf.items.len > 0) try attrs_buf.append(self.gpa, '|');
+            try attrs_buf.appendSlice(self.gpa, "colframe=");
+            try attrs_buf.appendSlice(self.gpa, hdr.colframe);
+        }
+
+        const blk: ev.Block = .{ .callout = .{
+            .kind_name = "tcolorbox",
+            .attrs = attrs_buf.items,
+        } };
+        try handler.enterBlock(blk, n.source);
+
+        if (hdr.title.len > 0) {
+            const t_off: u32 = @intCast(@intFromPtr(hdr.title.ptr) - @intFromPtr(self.src.ptr));
+            const t_span: ev.SourceSpan = .{ .start = t_off, .end = t_off + @as(u32, @intCast(hdr.title.len)) };
+            try handler.enterBlock(.callout_title, t_span);
+            try self.parseAndEmitSingleSlice(hdr.title, t_span.start, handler);
+            try handler.leaveBlock(.callout_title, t_span);
+        }
+
+        // Assemble inner Markdown body (converting \tcblower to thematic break `---`).
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(self.gpa);
+        if (hdr.rest.len > 0) {
+            try body.appendSlice(self.gpa, hdr.rest);
+            try body.append(self.gpa, '\n');
+        }
+        if (lines.len > 2) {
+            for (lines[1 .. lines.len - 1]) |ls| {
+                const l = self.src[ls.start..ls.end];
+                const trimmed = std.mem.trim(u8, l, " \t\r");
+                if (std.mem.startsWith(u8, trimmed, "\\tcblower")) {
+                    try body.appendSlice(self.gpa, "\n---\n\n");
+                } else {
+                    try body.appendSlice(self.gpa, l);
+                    try body.append(self.gpa, '\n');
+                }
+            }
+        }
+        if (lines.len >= 2) {
+            const last = self.src[lines[lines.len - 1].start..lines[lines.len - 1].end];
+            if (std.mem.indexOf(u8, last, "\\end{tcolorbox}")) |end_pos| {
+                const before = std.mem.trim(u8, last[0..end_pos], " \t\r");
+                if (before.len > 0) {
+                    try body.appendSlice(self.gpa, before);
+                    try body.append(self.gpa, '\n');
+                }
+            }
+        }
+
+        if (body.items.len > 0) {
+            var sub_opts = self.options;
+            sub_opts.extensions.front_matter = false;
+            var sub_tree = try blocks.parseBlocks(self.gpa, body.items, sub_opts);
+            defer sub_tree.deinit();
+            var sub_inl = InlineParser.init(self.gpa, body.items, &sub_tree, sub_opts);
+            defer sub_inl.deinit();
+            sub_inl.is_subdoc = true;
+            try sub_inl.emitDocument(handler);
+        }
+
+        try handler.leaveBlock(blk, n.source);
     }
 
     fn emitTable(self: *InlineParser, idx: u32, handler: anytype) !void {
@@ -318,6 +491,9 @@ pub const InlineParser = struct {
         self.backtick_failed = @splat(0);
         self.backtick_long_failed = 0;
         self.html_failed = @splat(0);
+        self.math_failed_single = 0;
+        self.math_failed_double = 0;
+        self.wikilink_failed = 0;
     }
 
     fn parseAndEmitSingleSlice(self: *InlineParser, raw: []const u8, src_start: u32, handler: anytype) !void {
@@ -499,6 +675,15 @@ pub const InlineParser = struct {
                 },
                 '!' => {
                     if (pos + 1 < text.len and text[pos + 1] == '[') {
+                        // Do not swallow `![` as an image opener when `[^label]` is a defined footnote!
+                        if (self.options.extensions.footnotes and pos + 2 < text.len and text[pos + 2] == '^') {
+                            if (ext_fn.matchRef(text, pos + 1)) |fref| {
+                                if (self.tree.footnote_defs.get(fref.label) != null) {
+                                    pos += 1;
+                                    continue;
+                                }
+                            }
+                        }
                         try self.flushText(text, text_start, pos);
                         const item_idx = try self.appendItem(.{
                             .kind = .open_bracket,
@@ -513,6 +698,43 @@ pub const InlineParser = struct {
                     }
                 },
                 '[' => {
+                    // Opt-in: Wikilinks `[[target]]` / `[[target|label]]`
+                    if (self.options.extensions.wikilinks and pos + 1 < text.len and text[pos + 1] == '[') {
+                        if (ext_wiki.match(text, pos, &self.wikilink_failed)) |wl| {
+                            try self.flushText(text, text_start, pos);
+                            const sp = self.mapSpan(pos, pos + wl.consumed);
+                            const target = try self.arena.allocator().dupe(u8, wl.target);
+                            const wl_ev: ev.Span = .{ .wikilink = .{ .target = target } };
+                            _ = try self.appendItem(.{ .kind = .open_span, .span_ev = wl_ev, .src_span = sp });
+                            _ = try self.appendItem(.{ .kind = .text, .text = wl.label, .src_span = sp });
+                            _ = try self.appendItem(.{ .kind = .close_span, .span_ev = wl_ev, .src_span = sp });
+                            pos += wl.consumed;
+                            text_start = pos;
+                            continue;
+                        }
+                    }
+                    // Opt-in: Footnote references `[^label]`
+                    if (self.options.extensions.footnotes and pos + 1 < text.len and text[pos + 1] == '^') {
+                        if (ext_fn.matchRef(text, pos)) |fref| {
+                            if (self.tree.footnote_defs.get(fref.label)) |def_node| {
+                                try self.flushText(text, text_start, pos);
+                                const sp = self.mapSpan(pos, pos + fref.consumed);
+                                const ref_info = try self.registerFootnoteRef(fref.label, def_node);
+                                const fn_ev: ev.Span = .{ .footnote_ref = .{
+                                    .label = ref_info.label,
+                                    .index = ref_info.index,
+                                    .ref_num = ref_info.ref_num,
+                                } };
+                                _ = try self.appendItem(.{ .kind = .open_span, .span_ev = fn_ev, .src_span = sp });
+                                _ = try self.appendItem(.{ .kind = .close_span, .span_ev = fn_ev, .src_span = sp });
+                                pos += fref.consumed;
+                                text_start = pos;
+                                continue;
+                            } else if (self.options.diagnostics) |d| {
+                                d.add(self.src, .reference, self.mapSpan(pos, pos + fref.consumed), "Undefined footnote reference '[^{s}]'", .{fref.label});
+                            }
+                        }
+                    }
                     try self.flushText(text, text_start, pos);
                     const item_idx = try self.appendItem(.{
                         .kind = .open_bracket,
@@ -522,6 +744,53 @@ pub const InlineParser = struct {
                     try self.pushBracket(item_idx, pos + 1, false);
                     pos += 1;
                     text_start = pos;
+                },
+                '^' => {
+                    // Opt-in: Pandoc inline footnotes `^[text]`
+                    if (self.options.extensions.footnotes and pos + 1 < text.len and text[pos + 1] == '[') {
+                        if (ext_fn.matchInlineNote(text, pos)) |inote| {
+                            try self.flushText(text, text_start, pos);
+                            const sp = self.mapSpan(pos, pos + inote.consumed);
+                            self.inline_fn_counter += 1;
+                            const label = try std.fmt.allocPrint(self.fn_arena.allocator(), "inline-{d}", .{self.inline_fn_counter});
+                            const content_copy = try self.fn_arena.allocator().dupe(u8, inote.content);
+                            try self.ref_footnotes.append(self.gpa, .{
+                                .label = label,
+                                .node_idx = none,
+                                .inline_content = content_copy,
+                                .inline_span = sp,
+                                .ref_count = 1,
+                            });
+                            const fn_ev: ev.Span = .{ .footnote_ref = .{
+                                .label = label,
+                                .index = @intCast(self.ref_footnotes.items.len),
+                                .ref_num = 1,
+                            } };
+                            _ = try self.appendItem(.{ .kind = .open_span, .span_ev = fn_ev, .src_span = sp });
+                            _ = try self.appendItem(.{ .kind = .close_span, .span_ev = fn_ev, .src_span = sp });
+                            pos += inote.consumed;
+                            text_start = pos;
+                            continue;
+                        }
+                    }
+                    pos += 1;
+                },
+                '$' => {
+                    // Opt-in: LaTeX math `$...$` and `$$...$$`
+                    if (self.options.extensions.math) {
+                        if (ext_math.matchInline(text, pos, &self.math_failed_single, &self.math_failed_double)) |m| {
+                            try self.flushText(text, text_start, pos);
+                            const sp = self.mapSpan(pos, pos + m.consumed);
+                            const m_ev: ev.Span = if (m.is_display) .math_display else .math_inline;
+                            _ = try self.appendItem(.{ .kind = .open_span, .span_ev = m_ev, .src_span = sp });
+                            _ = try self.appendItem(.{ .kind = .math, .text = m.content, .src_span = sp });
+                            _ = try self.appendItem(.{ .kind = .close_span, .span_ev = m_ev, .src_span = sp });
+                            pos += m.consumed;
+                            text_start = pos;
+                            continue;
+                        }
+                    }
+                    pos += 1;
                 },
                 ']' => {
                     try self.flushText(text, text_start, pos);
@@ -590,6 +859,7 @@ pub const InlineParser = struct {
                     try handler.leaveSpan(.code, it.src_span);
                 },
                 .html => try handler.text(.html, it.text, it.src_span),
+                .math => try handler.text(.math, it.text, it.src_span),
                 .entity => try handler.text(.entity, it.text, it.src_span),
                 .soft_break => try handler.text(.soft_break, "\n", it.src_span),
                 .hard_break => try handler.text(.hard_break, "\n", it.src_span),
@@ -604,6 +874,25 @@ pub const InlineParser = struct {
             }
             cur_idx = it.next;
         }
+    }
+
+    fn registerFootnoteRef(self: *InlineParser, label: []const u8, def_node: u32) !struct { label: []const u8, index: u32, ref_num: u32 } {
+        const gop = try self.ref_footnote_map.getOrPut(self.gpa, label);
+        if (!gop.found_existing) {
+            const idx: u32 = @intCast(self.ref_footnotes.items.len);
+            const key = try self.fn_arena.allocator().dupe(u8, label);
+            gop.key_ptr.* = key;
+            gop.value_ptr.* = idx;
+            try self.ref_footnotes.append(self.gpa, .{
+                .label = key,
+                .node_idx = def_node,
+                .ref_count = 1,
+            });
+            return .{ .label = key, .index = idx + 1, .ref_num = 1 };
+        }
+        const rf = &self.ref_footnotes.items[gop.value_ptr.*];
+        rf.ref_count += 1;
+        return .{ .label = rf.label, .index = gop.value_ptr.* + 1, .ref_num = rf.ref_count };
     }
 
     fn flushText(self: *InlineParser, text: []const u8, start: usize, end: usize) !void {
