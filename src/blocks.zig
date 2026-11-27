@@ -23,6 +23,7 @@ pub const BlockKind = enum(u8) {
     fenced_code,
     html_block,
     paragraph,
+    table,
 };
 
 /// A single line slice belonging to a leaf block, preserving exact source offsets plus
@@ -62,6 +63,8 @@ pub const BlockNode = struct {
     list_tight: bool = true,
     list_start: u32 = 1,
     list_req_indent: u16 = 0,
+    is_task: bool = false,
+    task_checked: bool = false,
 
     // Heading:
     heading_level: u8 = 0,
@@ -75,6 +78,10 @@ pub const BlockNode = struct {
 
     // HTML block (1..7):
     html_type: u8 = 0,
+
+    // GFM Table:
+    table_align_first: u32 = 0,
+    table_cols: u16 = 0,
 };
 
 pub const BlockTree = struct {
@@ -83,6 +90,7 @@ pub const BlockTree = struct {
     nodes: std.ArrayList(BlockNode) = .empty,
     lines: std.ArrayList(LineSlice) = .empty,
     link_refs: std.StringHashMapUnmanaged(LinkRef) = .empty,
+    table_alignments: std.ArrayList(ev.Align) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) BlockTree {
         return .{ .gpa = gpa, .arena = .init(gpa) };
@@ -92,6 +100,7 @@ pub const BlockTree = struct {
         self.nodes.deinit(self.gpa);
         self.lines.deinit(self.gpa);
         self.link_refs.deinit(self.gpa);
+        self.table_alignments.deinit(self.gpa);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -99,6 +108,11 @@ pub const BlockTree = struct {
     pub fn nodeLines(self: *const BlockTree, idx: u32) []const LineSlice {
         const n = self.nodes.items[idx];
         return self.lines.items[n.line_first .. n.line_first + n.line_len];
+    }
+
+    pub fn nodeTableAlignments(self: *const BlockTree, idx: u32) []const ev.Align {
+        const n = self.nodes.items[idx];
+        return self.table_alignments.items[n.table_align_first .. n.table_align_first + n.table_cols];
     }
 };
 
@@ -213,6 +227,7 @@ pub fn parseBlocks(gpa: std.mem.Allocator, src: []const u8, options: ev.Options)
     defer p.scratch.deinit(gpa);
     defer p.label_buf.deinit(gpa);
     defer p.unesc_buf.deinit(gpa);
+    defer p.tmp_aligns.deinit(gpa);
 
     // Node 0: document root
     try p.tree.nodes.append(gpa, .{
@@ -257,6 +272,7 @@ pub fn parseBlocks(gpa: std.mem.Allocator, src: []const u8, options: ev.Options)
 
     // Determine tight vs loose for all list nodes.
     p.computeListTightness();
+    if (options.extensions.task_lists) p.detectTaskListItems();
 
     return p.tree;
 }
@@ -271,6 +287,7 @@ const Parser = struct {
     scratch: std.ArrayList(u8) = .empty,
     label_buf: std.ArrayList(u8) = .empty,
     unesc_buf: std.ArrayList(u8) = .empty,
+    tmp_aligns: std.ArrayList(ev.Align) = .empty,
 
     fn node(self: *Parser, idx: u32) *BlockNode {
         return &self.tree.nodes.items[idx];
@@ -454,6 +471,26 @@ const Parser = struct {
                         break;
                     }
                 },
+                .table => {
+                    if (cur.blank) {
+                        all_matched = false;
+                        break;
+                    }
+                    if (cur.indent <= 3) {
+                        const rest = cur.line[cur.first_nonspace..];
+                        const ch = rest[0];
+                        if (ch == '>' or
+                            (ch == '#' and matchAtxHeading(rest) != null) or
+                            ((ch == '`' or ch == '~') and matchOpeningFence(rest) != null) or
+                            (ch == '<' and matchHtmlBlockStart(rest, false) != null) or
+                            ((ch == '*' or ch == '-' or ch == '_') and matchThematicBreak(rest)) or
+                            matchListMarker(cur, true) != null)
+                        {
+                            all_matched = false;
+                            break;
+                        }
+                    }
+                },
                 .list => {},
                 else => break,
             }
@@ -469,7 +506,8 @@ const Parser = struct {
         // -----------------------------------------------------------------
         while (self.node(container).kind != .indented_code and
             self.node(container).kind != .fenced_code and
-            self.node(container).kind != .html_block)
+            self.node(container).kind != .html_block and
+            self.node(container).kind != .table)
         {
             cur.findNextNonspace();
             const indented = cur.indent >= 4;
@@ -593,6 +631,54 @@ const Parser = struct {
                             self.tip = parent;
                             current_tip = parent;
                             continue;
+                        }
+                    }
+                }
+
+                // 5b. GFM Table delimiter row (immediately following a paragraph header line)
+                if (self.options.extensions.tables and self.node(container).kind == .paragraph and
+                    (ch == '|' or ch == '-' or ch == ':'))
+                {
+                    if (try parseTableDelimiterRow(self.gpa, rest, &self.tmp_aligns)) |delim_info| {
+                        const para = self.node(container);
+                        if (para.line_len > 0) {
+                            const hdr_ls = self.tree.lines.items[para.line_first + para.line_len - 1];
+                            const hdr_text = self.src[hdr_ls.start..hdr_ls.end];
+                            const hdr_info = countTableCells(hdr_text);
+                            if (hdr_info.count == delim_info.cols and (delim_info.has_pipe or hdr_info.has_pipe)) {
+                                if (!unmatched_closed) {
+                                    try self.closeUnmatchedBlocks(last_matched_container, cur.line_start, line_num);
+                                    unmatched_closed = true;
+                                }
+                                const align_first: u32 = @intCast(self.tree.table_alignments.items.len);
+                                try self.tree.table_alignments.appendSlice(self.gpa, self.tmp_aligns.items);
+
+                                if (self.node(container).line_len == 1) {
+                                    // Convert the entire 1-line paragraph into the table.
+                                    self.node(container).kind = .table;
+                                    self.node(container).table_align_first = align_first;
+                                    self.node(container).table_cols = @intCast(delim_info.cols);
+                                    self.node(container).source.end = cur.line_end;
+                                    self.updateBlankTracking(container, last_matched_container, false, line_num);
+                                    return;
+                                } else {
+                                    // Split last line off the paragraph as the table header!
+                                    self.node(container).line_len -= 1;
+                                    const parent = self.node(container).parent;
+                                    try self.finalize(container, hdr_ls.start, line_num);
+                                    self.tip = parent;
+                                    const tbl = try self.appendChild(parent, .{
+                                        .kind = .table,
+                                        .table_align_first = align_first,
+                                        .table_cols = @intCast(delim_info.cols),
+                                        .source = .{ .start = hdr_ls.start, .end = cur.line_end },
+                                        .start_line = line_num,
+                                    }, hdr_ls.start, line_num);
+                                    try self.addLineToLeaf(tbl, hdr_ls);
+                                    self.updateBlankTracking(tbl, last_matched_container, false, line_num);
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
@@ -722,7 +808,7 @@ const Parser = struct {
                 }
                 self.updateBlankTracking(container, last_matched_container, false, line_num);
             },
-            .paragraph => {
+            .paragraph, .table => {
                 if (!cur.blank) {
                     cur.advanceNextNonspace();
                     try self.addLineToLeaf(container, .{
@@ -870,6 +956,23 @@ const Parser = struct {
                 }
             }
             self.tree.nodes.items[idx].list_tight = tight;
+        }
+    }
+
+    fn detectTaskListItems(self: *Parser) void {
+        for (self.tree.nodes.items) |*n| {
+            if (n.kind != .list_item or n.first_child == none) continue;
+            const first = &self.tree.nodes.items[n.first_child];
+            if (first.kind != .paragraph or first.line_len == 0) continue;
+            const ls = &self.tree.lines.items[first.line_first];
+            const s = self.src[ls.start..ls.end];
+            if (s.len >= 4 and s[0] == '[' and (s[1] == ' ' or s[1] == 'x' or s[1] == 'X') and
+                s[2] == ']' and (s[3] == ' ' or s[3] == '\t'))
+            {
+                n.is_task = true;
+                n.task_checked = (s[1] != ' ');
+                ls.start += 4;
+            }
         }
     }
 
@@ -1223,4 +1326,152 @@ fn parseLinkRefDef(src: []const u8) ?LinkRefDef {
         return .{ .label = lbl.inner, .dest = dest.raw, .title = "", .consumed = consumed };
     }
     return null;
+}
+
+// ---------------------------------------------------------------------------
+// GFM §4.10 Table delimiter row & pipe row splitting
+// ---------------------------------------------------------------------------
+
+pub const TableCellSlice = struct {
+    start: usize,
+    end: usize,
+};
+
+fn trimTableRowOuter(row: []const u8) struct { slice: []const u8, offset: usize, has_pipe: bool } {
+    var start: usize = 0;
+    var end = row.len;
+    while (start < end and (row[start] == ' ' or row[start] == '\t')) start += 1;
+    while (end > start and (row[end - 1] == ' ' or row[end - 1] == '\t')) end -= 1;
+
+    var has_pipe = false;
+    if (start < end and row[start] == '|') {
+        start += 1;
+        has_pipe = true;
+    }
+    if (end > start and row[end - 1] == '|') {
+        // Count preceding backslashes to see if trailing '|' is escaped.
+        var bs: usize = 0;
+        var k = end - 1;
+        while (k > start and row[k - 1] == '\\') {
+            bs += 1;
+            k -= 1;
+        }
+        if ((bs % 2) == 0) {
+            end -= 1;
+            has_pipe = true;
+        }
+    }
+    return .{ .slice = row[start..end], .offset = start, .has_pipe = has_pipe };
+}
+
+fn countTableCells(row: []const u8) struct { count: usize, has_pipe: bool } {
+    const t = trimTableRowOuter(row);
+    var has_pipe = t.has_pipe;
+    if (t.slice.len == 0) return .{ .count = if (has_pipe) 0 else 0, .has_pipe = has_pipe };
+    var count: usize = 1;
+    var i: usize = 0;
+    while (i < t.slice.len) {
+        if (t.slice[i] == '\\' and i + 1 < t.slice.len) {
+            i += 2;
+        } else if (t.slice[i] == '|') {
+            count += 1;
+            has_pipe = true;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    return .{ .count = count, .has_pipe = has_pipe };
+}
+
+/// Splits a GFM table row into raw cell slices (trimmed of leading/trailing spaces/tabs).
+/// Offsets are relative to `row`.
+pub fn splitTableRow(gpa: std.mem.Allocator, row: []const u8, out: *std.ArrayList(TableCellSlice)) !void {
+    out.clearRetainingCapacity();
+    const t = trimTableRowOuter(row);
+    if (t.slice.len == 0) return;
+
+    var cell_start: usize = 0;
+    var i: usize = 0;
+    while (i <= t.slice.len) {
+        if (i < t.slice.len and t.slice[i] == '\\' and i + 1 < t.slice.len) {
+            i += 2;
+            continue;
+        }
+        if (i == t.slice.len or t.slice[i] == '|') {
+            var s = cell_start;
+            var e = i;
+            while (s < e and (t.slice[s] == ' ' or t.slice[s] == '\t')) s += 1;
+            while (e > s and (t.slice[e - 1] == ' ' or t.slice[e - 1] == '\t')) e -= 1;
+            try out.append(gpa, .{ .start = t.offset + s, .end = t.offset + e });
+            cell_start = i + 1;
+        }
+        i += 1;
+    }
+}
+
+/// Unescapes ONLY `\|` -> `|` into `out` per GFM §4.10, preserving all other backslash sequences.
+pub fn unescapeTablePipes(gpa: std.mem.Allocator, out: *std.ArrayList(u8), cell: []const u8) !void {
+    out.clearRetainingCapacity();
+    var i: usize = 0;
+    while (i < cell.len) {
+        if (cell[i] == '\\' and i + 1 < cell.len) {
+            if (cell[i + 1] == '|') {
+                try out.append(gpa, '|');
+            } else {
+                try out.appendSlice(gpa, cell[i .. i + 2]);
+            }
+            i += 2;
+        } else {
+            try out.append(gpa, cell[i]);
+            i += 1;
+        }
+    }
+}
+
+fn parseTableDelimiterRow(gpa: std.mem.Allocator, row: []const u8, out: *std.ArrayList(ev.Align)) !?struct { cols: usize, has_pipe: bool } {
+    out.clearRetainingCapacity();
+    const t = trimTableRowOuter(row);
+    var has_pipe = t.has_pipe;
+    if (t.slice.len == 0) return null;
+
+    var cell_start: usize = 0;
+    var i: usize = 0;
+    while (i <= t.slice.len) : (i += 1) {
+        if (i == t.slice.len or t.slice[i] == '|') {
+            if (i < t.slice.len) has_pipe = true;
+            var s = cell_start;
+            var e = i;
+            while (s < e and (t.slice[s] == ' ' or t.slice[s] == '\t')) s += 1;
+            while (e > s and (t.slice[e - 1] == ' ' or t.slice[e - 1] == '\t')) e -= 1;
+            if (s >= e) return null;
+
+            var left_colon = false;
+            var right_colon = false;
+            if (t.slice[s] == ':') {
+                left_colon = true;
+                s += 1;
+            }
+            if (e > s and t.slice[e - 1] == ':') {
+                right_colon = true;
+                e -= 1;
+            }
+            if (s >= e) return null; // must have at least one '-'
+            for (t.slice[s..e]) |c| {
+                if (c != '-') return null;
+            }
+            const al: ev.Align = if (left_colon and right_colon)
+                .center
+            else if (left_colon)
+                .left
+            else if (right_colon)
+                .right
+            else
+                .default;
+            try out.append(gpa, al);
+            cell_start = i + 1;
+        }
+    }
+    if (out.items.len == 0) return null;
+    return .{ .cols = out.items.len, .has_pipe = has_pipe };
 }

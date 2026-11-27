@@ -89,6 +89,45 @@ test "core smoke: renderHtml and parseAst" {
     try std.testing.expectEqual(@as(usize, 3), doc.nodes.items.len);
 }
 
+test "GFM extensions: tables, strikethrough, task lists, autolinks, tagfilter" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\| A | B |
+        \\| :--- | ---: |
+        \\| ~~x~~ | www.example.com |
+        \\
+        \\- [x] done
+        \\- [ ] todo
+        \\
+        \\<script>alert(1)</script>
+        \\
+    ;
+    const out = try renderHtml(gpa, src, .{ .extensions = .gfm });
+    defer gpa.free(out);
+    try std.testing.expectEqualStrings(
+        \\<table>
+        \\<thead>
+        \\<tr>
+        \\<th align="left">A</th>
+        \\<th align="right">B</th>
+        \\</tr>
+        \\</thead>
+        \\<tbody>
+        \\<tr>
+        \\<td align="left"><del>x</del></td>
+        \\<td align="right"><a href="http://www.example.com">www.example.com</a></td>
+        \\</tr>
+        \\</tbody>
+        \\</table>
+        \\<ul>
+        \\<li><input type="checkbox" checked="" disabled="" /> done</li>
+        \\<li><input type="checkbox" disabled="" /> todo</li>
+        \\</ul>
+        \\&lt;script>alert(1)&lt;/script>
+        \\
+    , out);
+}
+
 test "pathological inputs remain O(n) and bounded depth" {
     const gpa = std.testing.allocator;
     const cases = [_]struct { rep: []const u8, count: usize }{

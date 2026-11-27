@@ -14,6 +14,8 @@ pub const Renderer = struct {
     /// Inside an `<img>` span: render child text/code/entities as alt text only (no HTML tags).
     img_depth: u32 = 0,
     tagfilter: bool = false,
+    /// Pending GFM task list checkbox to emit at start of first paragraph (loose) or right after `<li>` (tight).
+    pending_task: ?bool = null,
 
     pub fn init(gpa: std.mem.Allocator, tagfilter: bool) Renderer {
         return .{ .gpa = gpa, .tagfilter = tagfilter };
@@ -77,10 +79,11 @@ pub const Renderer = struct {
                 try self.ensureNewline();
                 try self.write("<li>");
                 if (li.is_task) {
-                    try self.write(if (li.checked)
-                        "<input checked=\"\" disabled=\"\" type=\"checkbox\"> "
-                    else
-                        "<input disabled=\"\" type=\"checkbox\"> ");
+                    if (self.inTightList()) {
+                        try self.writeTaskCheckbox(li.checked);
+                    } else {
+                        self.pending_task = li.checked;
+                    }
                 }
             },
             .thematic_break => {
@@ -108,6 +111,10 @@ pub const Renderer = struct {
                 if (!self.inTightList()) {
                     try self.ensureNewline();
                     try self.write("<p>");
+                }
+                if (self.pending_task) |checked| {
+                    self.pending_task = null;
+                    try self.writeTaskCheckbox(checked);
                 }
             },
             .math_block => {
@@ -268,6 +275,13 @@ pub const Renderer = struct {
             .html => if (self.tagfilter) try self.writeTagFiltered(content) else try self.write(content),
             .normal, .code, .math, .entity => try self.writeEscaped(content),
         }
+    }
+
+    fn writeTaskCheckbox(self: *Renderer, checked: bool) !void {
+        try self.write(if (checked)
+            "<input type=\"checkbox\" checked=\"\" disabled=\"\" /> "
+        else
+            "<input type=\"checkbox\" disabled=\"\" /> ");
     }
 
     fn writeEscaped(self: *Renderer, s: []const u8) !void {

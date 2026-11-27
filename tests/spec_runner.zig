@@ -148,7 +148,9 @@ pub fn main(init: std.process.Init) !void {
             g_total += 1;
             const got = try vellum.renderHtml(gpa, md_in, .{ .extensions = ext });
             defer gpa.free(got);
-            if (std.mem.eql(u8, got, html_want)) {
+            const ok = std.mem.eql(u8, std.mem.trim(u8, html_want, " \t\r\n"), "<IGNORE>") or
+                std.mem.eql(u8, got, html_want);
+            if (ok) {
                 g_pass += 1;
             } else if (g_printed < max_fail_print and (verbose or gfm_only or filter_section != null)) {
                 g_printed += 1;

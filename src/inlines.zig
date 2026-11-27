@@ -9,6 +9,7 @@ const std = @import("std");
 const ev = @import("events.zig");
 const blocks = @import("blocks.zig");
 const entities = @import("entities.zig");
+const gfm_autolinks = @import("gfm_autolinks.zig");
 const lex = @import("lex.zig");
 const uni = @import("unicode.zig");
 
@@ -82,6 +83,8 @@ pub const InlineParser = struct {
     arena: std.heap.ArenaAllocator,
     tmp_buf: std.ArrayList(u8) = .empty,
     label_buf: std.ArrayList(u8) = .empty,
+    table_cells: std.ArrayList(blocks.TableCellSlice) = .empty,
+    cell_unesc: std.ArrayList(u8) = .empty,
 
     // O(n) failure-position caches per block:
     backtick_failed: [64]usize = @splat(0),
@@ -106,6 +109,8 @@ pub const InlineParser = struct {
         self.brackets.deinit(self.gpa);
         self.tmp_buf.deinit(self.gpa);
         self.label_buf.deinit(self.gpa);
+        self.table_cells.deinit(self.gpa);
+        self.cell_unesc.deinit(self.gpa);
         self.arena.deinit();
     }
 
@@ -139,7 +144,10 @@ pub const InlineParser = struct {
                 try handler.leaveBlock(blk, n.source);
             },
             .list_item => {
-                const blk: ev.Block = .{ .list_item = .{} };
+                const blk: ev.Block = .{ .list_item = .{
+                    .is_task = n.is_task,
+                    .checked = n.task_checked,
+                } };
                 try handler.enterBlock(blk, n.source);
                 try self.emitChildren(idx, handler);
                 try handler.leaveBlock(blk, n.source);
@@ -191,7 +199,73 @@ pub const InlineParser = struct {
                 try self.emitVerbatimLines(idx, .html, false, handler);
                 try handler.leaveBlock(.html_block, n.source);
             },
+            .table => {
+                try self.emitTable(idx, handler);
+            },
         }
+    }
+
+    fn emitTable(self: *InlineParser, idx: u32, handler: anytype) !void {
+        const n = self.tree.nodes.items[idx];
+        const alignments = self.tree.nodeTableAlignments(idx);
+        const lines = self.tree.nodeLines(idx);
+        if (lines.len == 0 or alignments.len == 0) return;
+
+        const tbl_ev: ev.Block = .{ .table = .{ .alignments = alignments } };
+        try handler.enterBlock(tbl_ev, n.source);
+
+        // Header row (lines[0])
+        const hdr_ls = lines[0];
+        const hdr_span: ev.SourceSpan = .{ .start = hdr_ls.start, .end = hdr_ls.end };
+        try handler.enterBlock(.table_head, hdr_span);
+        try self.emitTableRow(hdr_ls, alignments, true, handler);
+        try handler.leaveBlock(.table_head, hdr_span);
+
+        // Body rows (lines[1..])
+        if (lines.len > 1) {
+            const body_span: ev.SourceSpan = .{ .start = lines[1].start, .end = lines[lines.len - 1].end };
+            try handler.enterBlock(.table_body, body_span);
+            for (lines[1..]) |row_ls| {
+                try self.emitTableRow(row_ls, alignments, false, handler);
+            }
+            try handler.leaveBlock(.table_body, body_span);
+        }
+
+        try handler.leaveBlock(tbl_ev, n.source);
+    }
+
+    fn emitTableRow(
+        self: *InlineParser,
+        row_ls: blocks.LineSlice,
+        alignments: []const ev.Align,
+        is_header: bool,
+        handler: anytype,
+    ) !void {
+        const row_span: ev.SourceSpan = .{ .start = row_ls.start, .end = row_ls.end };
+        try handler.enterBlock(.table_row, row_span);
+        const raw_row = self.src[row_ls.start..row_ls.end];
+        try blocks.splitTableRow(self.gpa, raw_row, &self.table_cells);
+
+        for (alignments, 0..) |al, col| {
+            const cell_span: ev.SourceSpan = if (col < self.table_cells.items.len)
+                .{
+                    .start = row_ls.start + @as(u32, @intCast(self.table_cells.items[col].start)),
+                    .end = row_ls.start + @as(u32, @intCast(self.table_cells.items[col].end)),
+                }
+            else
+                .{ .start = row_ls.end, .end = row_ls.end };
+            const cell_ev: ev.Block = .{ .table_cell = .{ .header = is_header, .alignment = al } };
+            try handler.enterBlock(cell_ev, cell_span);
+            if (col < self.table_cells.items.len) {
+                const cs = self.table_cells.items[col];
+                if (cs.end > cs.start) {
+                    try blocks.unescapeTablePipes(self.gpa, &self.cell_unesc, raw_row[cs.start..cs.end]);
+                    try self.parseAndEmitSingleSlice(self.cell_unesc.items, cell_span.start, handler);
+                }
+            }
+            try handler.leaveBlock(cell_ev, cell_span);
+        }
+        try handler.leaveBlock(.table_row, row_span);
     }
 
     fn emitChildren(self: *InlineParser, parent_idx: u32, handler: anytype) !void {
@@ -246,6 +320,14 @@ pub const InlineParser = struct {
         self.html_failed = @splat(0);
     }
 
+    fn parseAndEmitSingleSlice(self: *InlineParser, raw: []const u8, src_start: u32, handler: anytype) !void {
+        if (raw.len == 0) return;
+        self.resetBlockState();
+        try self.line_map.append(self.gpa, .{ .buf_start = 0, .src_start = src_start });
+        try lex.appendReplaceNul(self.gpa, &self.buf, raw);
+        try self.parseCurrentBuffer(handler);
+    }
+
     fn parseAndEmitInlines(self: *InlineParser, idx: u32, trim_final_ws: bool, handler: anytype) !void {
         const lines = self.tree.nodeLines(idx);
         if (lines.len == 0) return;
@@ -274,6 +356,10 @@ pub const InlineParser = struct {
             }
         }
 
+        try self.parseCurrentBuffer(handler);
+    }
+
+    fn parseCurrentBuffer(self: *InlineParser, handler: anytype) !void {
         const text = self.buf.items;
         if (text.len == 0) return;
 
@@ -402,6 +488,15 @@ pub const InlineParser = struct {
                     pos = try self.parseDelimiterRun(text, pos, c);
                     text_start = pos;
                 },
+                '~' => {
+                    if (self.options.extensions.strikethrough) {
+                        try self.flushText(text, text_start, pos);
+                        pos = try self.parseDelimiterRun(text, pos, '~');
+                        text_start = pos;
+                    } else {
+                        pos += 1;
+                    }
+                },
                 '!' => {
                     if (pos + 1 < text.len and text[pos + 1] == '[') {
                         try self.flushText(text, text_start, pos);
@@ -443,8 +538,42 @@ pub const InlineParser = struct {
 
         // Walk doubly-linked list and emit push events!
         var cur_idx = self.head;
+        var link_depth: u32 = 0;
+        const do_autolinks = self.options.extensions.autolinks;
         while (cur_idx != none) {
             const it = self.items.items[cur_idx];
+            if (do_autolinks and link_depth == 0 and isPlainTextItem(it)) {
+                // Coalesce consecutive plain-text items (.text, .open_bracket, leftover .delim)
+                // so extended autolinks spanning literal '_' or '~' (e.g. `a_b@c.com`, `www._a.b.c`)
+                // are matched as a single contiguous run.
+                const first_text = plainTextSlice(it);
+                const first_span = it.src_span;
+                const next_idx = it.next;
+                if (next_idx == none or !isPlainTextItem(self.items.items[next_idx])) {
+                    if (first_text.len > 0) {
+                        try gfm_autolinks.emitWithAutolinks(self.arena.allocator(), first_text, first_span, handler);
+                    }
+                    cur_idx = next_idx;
+                } else {
+                    self.tmp_buf.clearRetainingCapacity();
+                    var span = first_span;
+                    var p = cur_idx;
+                    while (p != none and isPlainTextItem(self.items.items[p])) {
+                        const pit = self.items.items[p];
+                        const sl = plainTextSlice(pit);
+                        if (sl.len > 0) {
+                            try self.tmp_buf.appendSlice(self.gpa, sl);
+                            span.end = pit.src_span.end;
+                        }
+                        p = pit.next;
+                    }
+                    if (self.tmp_buf.items.len > 0) {
+                        try gfm_autolinks.emitWithAutolinks(self.arena.allocator(), self.tmp_buf.items, span, handler);
+                    }
+                    cur_idx = p;
+                }
+                continue;
+            }
             switch (it.kind) {
                 .skip => {},
                 .text, .open_bracket => {
@@ -464,8 +593,14 @@ pub const InlineParser = struct {
                 .entity => try handler.text(.entity, it.text, it.src_span),
                 .soft_break => try handler.text(.soft_break, "\n", it.src_span),
                 .hard_break => try handler.text(.hard_break, "\n", it.src_span),
-                .open_span => try handler.enterSpan(it.span_ev, it.src_span),
-                .close_span => try handler.leaveSpan(it.span_ev, it.src_span),
+                .open_span => {
+                    if (it.span_ev == .link) link_depth += 1;
+                    try handler.enterSpan(it.span_ev, it.src_span);
+                },
+                .close_span => {
+                    if (it.span_ev == .link and link_depth > 0) link_depth -= 1;
+                    try handler.leaveSpan(it.span_ev, it.src_span);
+                },
             }
             cur_idx = it.next;
         }
@@ -676,7 +811,7 @@ pub const InlineParser = struct {
             .delim_count = count,
         });
 
-        if (can_open or can_close) {
+        if ((can_open or can_close) and (ch != '~' or count <= 2)) {
             try self.delims.append(self.gpa, .{
                 .item_idx = item_idx,
                 .char = ch,
@@ -690,8 +825,8 @@ pub const InlineParser = struct {
     }
 
     fn processEmphasis(self: *InlineParser, stack_bottom: usize) !void {
-        // opener_bottom[char_idx (0='*', 1='_')][closer_len % 3][closer_can_open ? 1 : 0]
-        var opener_bottom: [2][3][2]usize = @splat(@splat(@splat(stack_bottom)));
+        // opener_bottom[char_idx (0='*', 1='_', 2='~')][closer_len % 3][closer_can_open ? 1 : 0]
+        var opener_bottom: [3][3][2]usize = @splat(@splat(@splat(stack_bottom)));
 
         var closer_i = stack_bottom;
         while (closer_i < self.delims.items.len) {
@@ -701,7 +836,11 @@ pub const InlineParser = struct {
                 continue;
             }
 
-            const char_idx: usize = if (closer.char == '*') 0 else 1;
+            const char_idx: usize = switch (closer.char) {
+                '*' => 0,
+                '_' => 1,
+                else => 2, // '~'
+            };
             const mod3: usize = closer.orig_len % 3;
             const c_open_idx: usize = if (closer.can_open) 1 else 0;
             const bottom = opener_bottom[char_idx][mod3][c_open_idx];
@@ -713,21 +852,36 @@ pub const InlineParser = struct {
                 j -= 1;
                 const op = self.delims.items[j];
                 if (!op.active or !op.can_open or op.count == 0 or op.char != closer.char) continue;
-                // Rule of 3 (CommonMark §6.2): if either can both open and close,
-                // sum of original lengths cannot be a multiple of 3 unless BOTH are multiples of 3.
-                if ((op.can_close or closer.can_open) and
-                    (op.orig_len + closer.orig_len) % 3 == 0 and
-                    (op.orig_len % 3 != 0 or closer.orig_len % 3 != 0))
-                {
-                    continue;
+                if (closer.char == '~') {
+                    // GFM strikethrough: exact length match (1 or 2).
+                    if (op.orig_len != closer.orig_len) continue;
+                } else {
+                    // Rule of 3 (CommonMark §6.2): if either can both open and close,
+                    // sum of original lengths cannot be a multiple of 3 unless BOTH are multiples of 3.
+                    if ((op.can_close or closer.can_open) and
+                        (op.orig_len + closer.orig_len) % 3 == 0 and
+                        (op.orig_len % 3 != 0 or closer.orig_len % 3 != 0))
+                    {
+                        continue;
+                    }
                 }
                 found_opener = j;
                 break;
             }
 
             if (found_opener) |op_i| {
-                const use_delims: u32 = if (self.delims.items[op_i].count >= 2 and self.delims.items[closer_i].count >= 2) 2 else 1;
-                const span_ev: ev.Span = if (use_delims == 2) .strong else .emphasis;
+                const use_delims: u32 = if (self.delims.items[closer_i].char == '~')
+                    self.delims.items[closer_i].count
+                else if (self.delims.items[op_i].count >= 2 and self.delims.items[closer_i].count >= 2)
+                    2
+                else
+                    1;
+                const span_ev: ev.Span = if (self.delims.items[closer_i].char == '~')
+                    .strikethrough
+                else if (use_delims == 2)
+                    .strong
+                else
+                    .emphasis;
 
                 self.delims.items[op_i].count -= use_delims;
                 self.delims.items[closer_i].count -= use_delims;
@@ -923,6 +1077,21 @@ pub const InlineParser = struct {
         return .{ .href = href, .title = title, .end_pos = i + 1 };
     }
 };
+
+inline fn isPlainTextItem(it: InlineItem) bool {
+    return switch (it.kind) {
+        .text, .open_bracket => true,
+        .delim => it.delim_count > 0,
+        else => false,
+    };
+}
+
+inline fn plainTextSlice(it: InlineItem) []const u8 {
+    return switch (it.kind) {
+        .delim => it.text[0..it.delim_count],
+        else => it.text,
+    };
+}
 
 inline fn isInlineWs(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r';
