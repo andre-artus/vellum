@@ -350,7 +350,7 @@ fn isHex(c: u8) bool {
 fn isUrlSafe(c: u8) bool {
     if (std.ascii.isAlphanumeric(c)) return true;
     return switch (c) {
-        '-', '_', '.', '~', '!', '*', '\'', '(', ')', ';', ':', '@', '=', '+', '$', ',', '/', '?', '#', '[', ']' => true,
+        '-', '_', '.', '~', '!', '*', '\'', '(', ')', ';', ':', '@', '=', '+', '$', ',', '/', '?', '#' => true,
         else => false,
     };
 }

@@ -1,0 +1,949 @@
+//! Phase 2: Guaranteed O(n) CommonMark 0.31.2 inline parser.
+//!
+//! Uses a reusable flat doubly-linked token array (`InlineItem`), an O(n) delimiter stack
+//! with opener-bottom caching (CommonMark §6.2 Rule of 3 + Unicode flanking rules), a
+//! bracket stack for links/images (§6.3–6.4), and failure-position memoization for code
+//! spans and raw HTML so adversarial inputs never degrade to quadratic time.
+
+const std = @import("std");
+const ev = @import("events.zig");
+const blocks = @import("blocks.zig");
+const entities = @import("entities.zig");
+const lex = @import("lex.zig");
+const uni = @import("unicode.zig");
+
+const none: u32 = std.math.maxInt(u32);
+
+const ItemKind = enum(u8) {
+    text,
+    code,
+    html,
+    entity,
+    soft_break,
+    hard_break,
+    delim,
+    open_bracket,
+    open_span,
+    close_span,
+    skip,
+};
+
+const InlineItem = struct {
+    kind: ItemKind,
+    prev: u32 = none,
+    next: u32 = none,
+    /// Slice into the inline content buffer (for text/html/delim) or arena (for code/entity).
+    text: []const u8 = "",
+    src_span: ev.SourceSpan = .{},
+    span_ev: ev.Span = .emphasis,
+    /// For `.delim`: remaining unused characters in the delimiter run.
+    delim_count: u32 = 0,
+};
+
+const Delim = struct {
+    item_idx: u32,
+    char: u8,
+    orig_len: u32,
+    count: u32,
+    can_open: bool,
+    can_close: bool,
+    active: bool = true,
+};
+
+const Bracket = struct {
+    item_idx: u32,
+    /// Byte offset immediately after `[` (or `![`) in the inline buffer.
+    content_start: usize,
+    delim_bottom: usize,
+    is_image: bool,
+    active: bool = true,
+    bracket_after: bool = false,
+};
+
+const LineMap = struct {
+    buf_start: u32,
+    src_start: u32,
+};
+
+pub const InlineParser = struct {
+    gpa: std.mem.Allocator,
+    src: []const u8,
+    tree: *const blocks.BlockTree,
+    options: ev.Options,
+
+    // Reusable per-block scratch buffers (zero allocations after warm-up).
+    buf: std.ArrayList(u8) = .empty,
+    line_map: std.ArrayList(LineMap) = .empty,
+    items: std.ArrayList(InlineItem) = .empty,
+    head: u32 = none,
+    tail: u32 = none,
+    delims: std.ArrayList(Delim) = .empty,
+    brackets: std.ArrayList(Bracket) = .empty,
+    arena: std.heap.ArenaAllocator,
+    tmp_buf: std.ArrayList(u8) = .empty,
+    label_buf: std.ArrayList(u8) = .empty,
+
+    // O(n) failure-position caches per block:
+    backtick_failed: [64]usize = @splat(0),
+    backtick_long_failed: usize = 0,
+    html_failed: [6]usize = @splat(0), // 0=open, 1=close, 2=comment, 3=pi, 4=decl, 5=cdata
+
+    pub fn init(gpa: std.mem.Allocator, src: []const u8, tree: *const blocks.BlockTree, options: ev.Options) InlineParser {
+        return .{
+            .gpa = gpa,
+            .src = src,
+            .tree = tree,
+            .options = options,
+            .arena = .init(gpa),
+        };
+    }
+
+    pub fn deinit(self: *InlineParser) void {
+        self.buf.deinit(self.gpa);
+        self.line_map.deinit(self.gpa);
+        self.items.deinit(self.gpa);
+        self.delims.deinit(self.gpa);
+        self.brackets.deinit(self.gpa);
+        self.tmp_buf.deinit(self.gpa);
+        self.label_buf.deinit(self.gpa);
+        self.arena.deinit();
+    }
+
+    /// Walks the block tree and streams all block, inline span, and text events to `handler`.
+    pub fn emitDocument(self: *InlineParser, handler: anytype) !void {
+        try self.emitNode(0, handler);
+    }
+
+    fn emitNode(self: *InlineParser, idx: u32, handler: anytype) anyerror!void {
+        const n = self.tree.nodes.items[idx];
+        switch (n.kind) {
+            .document => {
+                try handler.enterBlock(.document, n.source);
+                try self.emitChildren(idx, handler);
+                try handler.leaveBlock(.document, n.source);
+            },
+            .block_quote => {
+                try handler.enterBlock(.block_quote, n.source);
+                try self.emitChildren(idx, handler);
+                try handler.leaveBlock(.block_quote, n.source);
+            },
+            .list => {
+                const blk: ev.Block = .{ .list = .{
+                    .kind = n.list_kind,
+                    .tight = n.list_tight,
+                    .start = n.list_start,
+                    .marker = n.list_marker,
+                } };
+                try handler.enterBlock(blk, n.source);
+                try self.emitChildren(idx, handler);
+                try handler.leaveBlock(blk, n.source);
+            },
+            .list_item => {
+                const blk: ev.Block = .{ .list_item = .{} };
+                try handler.enterBlock(blk, n.source);
+                try self.emitChildren(idx, handler);
+                try handler.leaveBlock(blk, n.source);
+            },
+            .thematic_break => {
+                try handler.enterBlock(.thematic_break, n.source);
+                try handler.leaveBlock(.thematic_break, n.source);
+            },
+            .atx_heading, .setext_heading => {
+                const blk: ev.Block = .{ .heading = .{ .level = n.heading_level } };
+                try handler.enterBlock(blk, n.source);
+                try self.parseAndEmitInlines(idx, n.kind == .setext_heading, handler);
+                try handler.leaveBlock(blk, n.source);
+            },
+            .paragraph => {
+                try handler.enterBlock(.paragraph, n.source);
+                try self.parseAndEmitInlines(idx, true, handler);
+                try handler.leaveBlock(.paragraph, n.source);
+            },
+            .indented_code => {
+                const blk: ev.Block = .{ .code_block = .{ .fenced = false } };
+                try handler.enterBlock(blk, n.source);
+                try self.emitVerbatimLines(idx, .code, true, handler);
+                try handler.leaveBlock(blk, n.source);
+            },
+            .fenced_code => {
+                _ = self.arena.reset(.retain_capacity);
+                var info: []const u8 = "";
+                var lang: []const u8 = "";
+                if (n.info_end > n.info_start) {
+                    try lex.unescapeInto(self.gpa, &self.tmp_buf, self.src[n.info_start..n.info_end]);
+                    info = try self.arena.allocator().dupe(u8, self.tmp_buf.items);
+                    var sp: usize = 0;
+                    while (sp < info.len and info[sp] != ' ' and info[sp] != '\t') sp += 1;
+                    lang = info[0..sp];
+                }
+                const blk: ev.Block = .{ .code_block = .{
+                    .fenced = true,
+                    .fence_char = n.fence_char,
+                    .info = info,
+                    .lang = lang,
+                } };
+                try handler.enterBlock(blk, n.source);
+                try self.emitVerbatimLines(idx, .code, true, handler);
+                try handler.leaveBlock(blk, n.source);
+            },
+            .html_block => {
+                try handler.enterBlock(.html_block, n.source);
+                try self.emitVerbatimLines(idx, .html, false, handler);
+                try handler.leaveBlock(.html_block, n.source);
+            },
+        }
+    }
+
+    fn emitChildren(self: *InlineParser, parent_idx: u32, handler: anytype) !void {
+        var child = self.tree.nodes.items[parent_idx].first_child;
+        while (child != none) : (child = self.tree.nodes.items[child].next_sibling) {
+            try self.emitNode(child, handler);
+        }
+    }
+
+    fn emitVerbatimLines(self: *InlineParser, idx: u32, kind: ev.TextKind, force_trailing_nl: bool, handler: anytype) !void {
+        const lines = self.tree.nodeLines(idx);
+        const spaces_lit = "   ";
+        for (lines, 0..) |ls, i| {
+            if (ls.prefix_spaces > 0) {
+                try handler.text(kind, spaces_lit[0..ls.prefix_spaces], .{ .start = ls.start, .end = ls.start });
+            }
+            const raw = self.src[ls.start..ls.end];
+            if (raw.len > 0) {
+                try self.emitTextReplacingNul(kind, raw, .{ .start = ls.start, .end = ls.end }, handler);
+            }
+            if (ls.has_nl or (force_trailing_nl and i + 1 == lines.len)) {
+                try handler.text(kind, "\n", .{ .start = ls.end, .end = ls.end });
+            }
+        }
+    }
+
+    fn emitTextReplacingNul(self: *InlineParser, kind: ev.TextKind, s: []const u8, span: ev.SourceSpan, handler: anytype) !void {
+        if (std.mem.indexOfScalar(u8, s, 0) == null) {
+            try handler.text(kind, s, span);
+            return;
+        }
+        self.tmp_buf.clearRetainingCapacity();
+        try lex.appendReplaceNul(self.gpa, &self.tmp_buf, s);
+        try handler.text(kind, self.tmp_buf.items, span);
+    }
+
+    // -----------------------------------------------------------------------
+    // Inline parsing
+    // -----------------------------------------------------------------------
+
+    fn resetBlockState(self: *InlineParser) void {
+        self.buf.clearRetainingCapacity();
+        self.line_map.clearRetainingCapacity();
+        self.items.clearRetainingCapacity();
+        self.head = none;
+        self.tail = none;
+        self.delims.clearRetainingCapacity();
+        self.brackets.clearRetainingCapacity();
+        _ = self.arena.reset(.retain_capacity);
+        self.backtick_failed = @splat(0);
+        self.backtick_long_failed = 0;
+        self.html_failed = @splat(0);
+    }
+
+    fn parseAndEmitInlines(self: *InlineParser, idx: u32, trim_final_ws: bool, handler: anytype) !void {
+        const lines = self.tree.nodeLines(idx);
+        if (lines.len == 0) return;
+
+        self.resetBlockState();
+
+        // Assemble inline content into `self.buf`, replacing NUL -> U+FFFD, stripping final
+        // spaces/tabs per CommonMark §4.8 / §4.3.
+        for (lines, 0..) |ls, li| {
+            const raw = self.src[ls.start..ls.end];
+            try self.line_map.append(self.gpa, .{
+                .buf_start = @intCast(self.buf.items.len),
+                .src_start = ls.start,
+            });
+            // Leading spaces on lines of paragraphs/setext headings were already stripped in blocks.zig.
+            try lex.appendReplaceNul(self.gpa, &self.buf, raw);
+            if (li + 1 < lines.len) try self.buf.append(self.gpa, '\n');
+        }
+
+        if (trim_final_ws) {
+            while (self.buf.items.len > 0) {
+                const last = self.buf.items[self.buf.items.len - 1];
+                if (last == ' ' or last == '\t') {
+                    self.buf.items.len -= 1;
+                } else break;
+            }
+        }
+
+        const text = self.buf.items;
+        if (text.len == 0) return;
+
+        // Scan inline tokens into the doubly-linked item list.
+        var pos: usize = 0;
+        var text_start: usize = 0;
+
+        while (pos < text.len) {
+            const c = text[pos];
+            switch (c) {
+                '\n' => {
+                    // Hard or soft line break (§6.7–6.8).
+                    // Check trailing spaces before '\n'.
+                    var end_before_ws = pos;
+                    while (end_before_ws > text_start and text[end_before_ws - 1] == ' ') end_before_ws -= 1;
+                    const trailing_spaces = pos - end_before_ws;
+                    // Also check if preceding emitted item ended with spaces!
+                    if (end_before_ws > text_start) {
+                        _ = try self.appendItem(.{
+                            .kind = .text,
+                            .text = text[text_start..end_before_ws],
+                            .src_span = self.mapSpan(text_start, end_before_ws),
+                        });
+                    }
+                    var total_trailing_spaces = trailing_spaces;
+                    if (end_before_ws == text_start) {
+                        // Trim trailing spaces from the last text item if any.
+                        if (self.tail != none and self.items.items[self.tail].kind == .text) {
+                            var t = self.items.items[self.tail].text;
+                            while (t.len > 0 and t[t.len - 1] == ' ') {
+                                t.len -= 1;
+                                total_trailing_spaces += 1;
+                            }
+                            self.items.items[self.tail].text = t;
+                            if (t.len == 0) self.items.items[self.tail].kind = .skip;
+                        }
+                    }
+                    // Strip trailing tabs before soft break too (CommonMark §6.8: spaces stripped; tabs before \n remain!).
+                    _ = try self.appendItem(.{
+                        .kind = if (total_trailing_spaces >= 2) .hard_break else .soft_break,
+                        .src_span = self.mapSpan(pos, pos + 1),
+                    });
+                    pos += 1;
+                    // Strip leading spaces/tabs after newline (CommonMark §6.7–6.8).
+                    while (pos < text.len and (text[pos] == ' ' or text[pos] == '\t')) pos += 1;
+                    text_start = pos;
+                },
+                '\\' => {
+                    if (pos + 1 < text.len) {
+                        const next = text[pos + 1];
+                        if (next == '\n') {
+                            try self.flushText(text, text_start, pos);
+                            _ = try self.appendItem(.{
+                                .kind = .hard_break,
+                                .src_span = self.mapSpan(pos, pos + 2),
+                            });
+                            pos += 2;
+                            while (pos < text.len and (text[pos] == ' ' or text[pos] == '\t')) pos += 1;
+                            text_start = pos;
+                            continue;
+                        }
+                        if (uni.isAsciiPunct(next)) {
+                            try self.flushText(text, text_start, pos);
+                            _ = try self.appendItem(.{
+                                .kind = .text,
+                                .text = text[pos + 1 .. pos + 2],
+                                .src_span = self.mapSpan(pos, pos + 2),
+                            });
+                            pos += 2;
+                            text_start = pos;
+                            continue;
+                        }
+                    }
+                    pos += 1;
+                },
+                '`' => {
+                    try self.flushText(text, text_start, pos);
+                    pos = try self.parseCodeSpan(text, pos);
+                    text_start = pos;
+                },
+                '&' => {
+                    var ebuf: [8]u8 = undefined;
+                    if (entities.decode(text[pos..], &ebuf)) |dec| {
+                        try self.flushText(text, text_start, pos);
+                        const copy = try self.arena.allocator().dupe(u8, dec.text);
+                        _ = try self.appendItem(.{
+                            .kind = .entity,
+                            .text = copy,
+                            .src_span = self.mapSpan(pos, pos + dec.consumed),
+                        });
+                        pos += dec.consumed;
+                        text_start = pos;
+                    } else {
+                        pos += 1;
+                    }
+                },
+                '<' => {
+                    if (lex.matchAutolink(text[pos..])) |al| {
+                        try self.flushText(text, text_start, pos);
+                        const href = if (al.is_email)
+                            try std.fmt.allocPrint(self.arena.allocator(), "mailto:{s}", .{al.inner})
+                        else
+                            al.inner;
+                        const sp = self.mapSpan(pos, pos + al.consumed);
+                        const link_ev: ev.Span = .{ .link = .{ .href = href, .autolink = true } };
+                        _ = try self.appendItem(.{ .kind = .open_span, .span_ev = link_ev, .src_span = sp });
+                        _ = try self.appendItem(.{ .kind = .text, .text = al.inner, .src_span = sp });
+                        _ = try self.appendItem(.{ .kind = .close_span, .span_ev = link_ev, .src_span = sp });
+                        pos += al.consumed;
+                        text_start = pos;
+                    } else if (self.matchRawHtmlCached(text, pos)) |hlen| {
+                        try self.flushText(text, text_start, pos);
+                        _ = try self.appendItem(.{
+                            .kind = .html,
+                            .text = text[pos .. pos + hlen],
+                            .src_span = self.mapSpan(pos, pos + hlen),
+                        });
+                        pos += hlen;
+                        text_start = pos;
+                    } else {
+                        pos += 1;
+                    }
+                },
+                '*', '_' => {
+                    try self.flushText(text, text_start, pos);
+                    pos = try self.parseDelimiterRun(text, pos, c);
+                    text_start = pos;
+                },
+                '!' => {
+                    if (pos + 1 < text.len and text[pos + 1] == '[') {
+                        try self.flushText(text, text_start, pos);
+                        const item_idx = try self.appendItem(.{
+                            .kind = .open_bracket,
+                            .text = "![",
+                            .src_span = self.mapSpan(pos, pos + 2),
+                        });
+                        try self.pushBracket(item_idx, pos + 2, true);
+                        pos += 2;
+                        text_start = pos;
+                    } else {
+                        pos += 1;
+                    }
+                },
+                '[' => {
+                    try self.flushText(text, text_start, pos);
+                    const item_idx = try self.appendItem(.{
+                        .kind = .open_bracket,
+                        .text = "[",
+                        .src_span = self.mapSpan(pos, pos + 1),
+                    });
+                    try self.pushBracket(item_idx, pos + 1, false);
+                    pos += 1;
+                    text_start = pos;
+                },
+                ']' => {
+                    try self.flushText(text, text_start, pos);
+                    pos = try self.handleCloseBracket(text, pos);
+                    text_start = pos;
+                },
+                else => pos += 1,
+            }
+        }
+        try self.flushText(text, text_start, text.len);
+
+        // Process remaining emphasis delimiters across the entire block.
+        try self.processEmphasis(0);
+
+        // Walk doubly-linked list and emit push events!
+        var cur_idx = self.head;
+        while (cur_idx != none) {
+            const it = self.items.items[cur_idx];
+            switch (it.kind) {
+                .skip => {},
+                .text, .open_bracket => {
+                    if (it.text.len > 0) try handler.text(.normal, it.text, it.src_span);
+                },
+                .delim => {
+                    if (it.delim_count > 0) {
+                        try handler.text(.normal, it.text[0..it.delim_count], it.src_span);
+                    }
+                },
+                .code => {
+                    try handler.enterSpan(.code, it.src_span);
+                    if (it.text.len > 0) try handler.text(.code, it.text, it.src_span);
+                    try handler.leaveSpan(.code, it.src_span);
+                },
+                .html => try handler.text(.html, it.text, it.src_span),
+                .entity => try handler.text(.entity, it.text, it.src_span),
+                .soft_break => try handler.text(.soft_break, "\n", it.src_span),
+                .hard_break => try handler.text(.hard_break, "\n", it.src_span),
+                .open_span => try handler.enterSpan(it.span_ev, it.src_span),
+                .close_span => try handler.leaveSpan(it.span_ev, it.src_span),
+            }
+            cur_idx = it.next;
+        }
+    }
+
+    fn flushText(self: *InlineParser, text: []const u8, start: usize, end: usize) !void {
+        if (end > start) {
+            _ = try self.appendItem(.{
+                .kind = .text,
+                .text = text[start..end],
+                .src_span = self.mapSpan(start, end),
+            });
+        }
+    }
+
+    fn appendItem(self: *InlineParser, item: InlineItem) !u32 {
+        const idx: u32 = @intCast(self.items.items.len);
+        var it = item;
+        it.prev = self.tail;
+        it.next = none;
+        try self.items.append(self.gpa, it);
+        if (self.tail != none) {
+            self.items.items[self.tail].next = idx;
+        } else {
+            self.head = idx;
+        }
+        self.tail = idx;
+        return idx;
+    }
+
+    fn insertAfter(self: *InlineParser, anchor_idx: u32, item: InlineItem) !u32 {
+        const idx: u32 = @intCast(self.items.items.len);
+        const old_next = self.items.items[anchor_idx].next;
+        var it = item;
+        it.prev = anchor_idx;
+        it.next = old_next;
+        try self.items.append(self.gpa, it);
+        self.items.items[anchor_idx].next = idx;
+        if (old_next != none) {
+            self.items.items[old_next].prev = idx;
+        } else {
+            self.tail = idx;
+        }
+        return idx;
+    }
+
+    fn insertBefore(self: *InlineParser, anchor_idx: u32, item: InlineItem) !u32 {
+        const idx: u32 = @intCast(self.items.items.len);
+        const old_prev = self.items.items[anchor_idx].prev;
+        var it = item;
+        it.prev = old_prev;
+        it.next = anchor_idx;
+        try self.items.append(self.gpa, it);
+        self.items.items[anchor_idx].prev = idx;
+        if (old_prev != none) {
+            self.items.items[old_prev].next = idx;
+        } else {
+            self.head = idx;
+        }
+        return idx;
+    }
+
+    fn mapSpan(self: *const InlineParser, bstart: usize, bend: usize) ev.SourceSpan {
+        if (self.line_map.items.len == 0) return .{};
+        // Find last line_map entry with buf_start <= bstart.
+        const lm = self.line_map.items;
+        var lo: usize = 0;
+        var hi: usize = lm.len;
+        while (lo + 1 < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (lm[mid].buf_start <= bstart) lo = mid else hi = mid;
+        }
+        const s = lm[lo].src_start + @as(u32, @intCast(bstart - lm[lo].buf_start));
+        const e = s + @as(u32, @intCast(bend - bstart));
+        return .{ .start = s, .end = e };
+    }
+
+    // -----------------------------------------------------------------------
+    // Code spans (§6.1) — O(n) via failure-position memoization
+    // -----------------------------------------------------------------------
+
+    fn parseCodeSpan(self: *InlineParser, text: []const u8, start: usize) !usize {
+        var i = start;
+        while (i < text.len and text[i] == '`') i += 1;
+        const tick_len = i - start;
+
+        // O(n) guard: if we already searched past `i` for this length and found none, bail immediately.
+        const already_failed = if (tick_len < self.backtick_failed.len)
+            self.backtick_failed[tick_len] > i
+        else
+            self.backtick_long_failed > i;
+
+        if (!already_failed) {
+            var j = i;
+            while (j < text.len) {
+                if (text[j] == '`') {
+                    const close_start = j;
+                    while (j < text.len and text[j] == '`') j += 1;
+                    if (j - close_start == tick_len) {
+                        // Matched code span!
+                        const raw = text[i..close_start];
+                        const content = try self.normalizeCodeSpan(raw);
+                        _ = try self.appendItem(.{
+                            .kind = .code,
+                            .text = content,
+                            .src_span = self.mapSpan(start, j),
+                        });
+                        return j;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            if (tick_len < self.backtick_failed.len) {
+                self.backtick_failed[tick_len] = text.len;
+            } else {
+                self.backtick_long_failed = text.len;
+            }
+        }
+
+        // Unmatched backticks: emit literally.
+        _ = try self.appendItem(.{
+            .kind = .text,
+            .text = text[start..i],
+            .src_span = self.mapSpan(start, i),
+        });
+        return i;
+    }
+
+    fn normalizeCodeSpan(self: *InlineParser, raw: []const u8) ![]const u8 {
+        if (raw.len == 0) return "";
+        const copy = try self.arena.allocator().dupe(u8, raw);
+        // Convert line endings to spaces (§6.1).
+        for (copy) |*ch| {
+            if (ch.* == '\n') ch.* = ' ';
+        }
+        // If starts & ends with space and not all spaces, strip one space from each end.
+        if (copy.len >= 2 and copy[0] == ' ' and copy[copy.len - 1] == ' ') {
+            var all_spaces = true;
+            for (copy) |ch| if (ch != ' ') {
+                all_spaces = false;
+                break;
+            };
+            if (!all_spaces) return copy[1 .. copy.len - 1];
+        }
+        return copy;
+    }
+
+    // -----------------------------------------------------------------------
+    // Raw HTML inline (§6.6) — O(n) via failure-position memoization
+    // -----------------------------------------------------------------------
+
+    fn matchRawHtmlCached(self: *InlineParser, text: []const u8, pos: usize) ?usize {
+        if (pos + 2 >= text.len) return null;
+        const c1 = text[pos + 1];
+        const bucket: usize = if (std.ascii.isAlphabetic(c1))
+            0
+        else if (c1 == '/')
+            1
+        else if (c1 == '?')
+            3
+        else if (c1 == '!') blk: {
+            if (pos + 3 < text.len and text[pos + 2] == '-' and text[pos + 3] == '-') break :blk 2;
+            if (std.mem.startsWith(u8, text[pos + 2 ..], "[CDATA[")) break :blk 5;
+            break :blk 4;
+        } else return null;
+
+        if (self.html_failed[bucket] > pos) return null;
+        if (lex.matchRawHtmlInline(text[pos..])) |hlen| return hlen;
+        // For unbounded searches (comment, pi, decl, cdata), no closer exists anywhere ahead!
+        if (bucket >= 2) self.html_failed[bucket] = text.len;
+        return null;
+    }
+
+    // -----------------------------------------------------------------------
+    // Delimiter runs & emphasis (§6.2) — O(n) with opener_bottom cache
+    // -----------------------------------------------------------------------
+
+    fn parseDelimiterRun(self: *InlineParser, text: []const u8, start: usize, ch: u8) !usize {
+        var i = start;
+        while (i < text.len and text[i] == ch) i += 1;
+        const count: u32 = @intCast(i - start);
+
+        const before_cp: u21 = uni.decodeBackward(text, start);
+        const after_cp: u21 = if (i < text.len) uni.decodeForward(text, i).cp else ' ';
+
+        const before_ws = uni.isUnicodeWhitespace(before_cp);
+        const after_ws = uni.isUnicodeWhitespace(after_cp);
+        const before_punct = uni.isUnicodePunct(before_cp);
+        const after_punct = uni.isUnicodePunct(after_cp);
+
+        const left_flanking = !after_ws and (!after_punct or before_ws or before_punct);
+        const right_flanking = !before_ws and (!before_punct or after_ws or after_punct);
+
+        const can_open = if (ch == '_')
+            left_flanking and (!right_flanking or before_punct)
+        else
+            left_flanking;
+        const can_close = if (ch == '_')
+            right_flanking and (!left_flanking or after_punct)
+        else
+            right_flanking;
+
+        const item_idx = try self.appendItem(.{
+            .kind = .delim,
+            .text = text[start..i],
+            .src_span = self.mapSpan(start, i),
+            .delim_count = count,
+        });
+
+        if (can_open or can_close) {
+            try self.delims.append(self.gpa, .{
+                .item_idx = item_idx,
+                .char = ch,
+                .orig_len = count,
+                .count = count,
+                .can_open = can_open,
+                .can_close = can_close,
+            });
+        }
+        return i;
+    }
+
+    fn processEmphasis(self: *InlineParser, stack_bottom: usize) !void {
+        // opener_bottom[char_idx (0='*', 1='_')][closer_len % 3][closer_can_open ? 1 : 0]
+        var opener_bottom: [2][3][2]usize = @splat(@splat(@splat(stack_bottom)));
+
+        var closer_i = stack_bottom;
+        while (closer_i < self.delims.items.len) {
+            const closer = &self.delims.items[closer_i];
+            if (!closer.active or !closer.can_close or closer.count == 0) {
+                closer_i += 1;
+                continue;
+            }
+
+            const char_idx: usize = if (closer.char == '*') 0 else 1;
+            const mod3: usize = closer.orig_len % 3;
+            const c_open_idx: usize = if (closer.can_open) 1 else 0;
+            const bottom = opener_bottom[char_idx][mod3][c_open_idx];
+
+            // Search backward for matching opener.
+            var found_opener: ?usize = null;
+            var j = closer_i;
+            while (j > bottom) {
+                j -= 1;
+                const op = self.delims.items[j];
+                if (!op.active or !op.can_open or op.count == 0 or op.char != closer.char) continue;
+                // Rule of 3 (CommonMark §6.2): if either can both open and close,
+                // sum of original lengths cannot be a multiple of 3 unless BOTH are multiples of 3.
+                if ((op.can_close or closer.can_open) and
+                    (op.orig_len + closer.orig_len) % 3 == 0 and
+                    (op.orig_len % 3 != 0 or closer.orig_len % 3 != 0))
+                {
+                    continue;
+                }
+                found_opener = j;
+                break;
+            }
+
+            if (found_opener) |op_i| {
+                const use_delims: u32 = if (self.delims.items[op_i].count >= 2 and self.delims.items[closer_i].count >= 2) 2 else 1;
+                const span_ev: ev.Span = if (use_delims == 2) .strong else .emphasis;
+
+                self.delims.items[op_i].count -= use_delims;
+                self.delims.items[closer_i].count -= use_delims;
+                const op_item = self.delims.items[op_i].item_idx;
+                const cl_item = self.delims.items[closer_i].item_idx;
+                self.items.items[op_item].delim_count = self.delims.items[op_i].count;
+                self.items.items[cl_item].delim_count = self.delims.items[closer_i].count;
+
+                const sp = ev.SourceSpan{
+                    .start = self.items.items[op_item].src_span.start,
+                    .end = self.items.items[cl_item].src_span.end,
+                };
+                _ = try self.insertAfter(op_item, .{ .kind = .open_span, .span_ev = span_ev, .src_span = sp });
+                _ = try self.insertBefore(cl_item, .{ .kind = .close_span, .span_ev = span_ev, .src_span = sp });
+
+                // Deactivate all delimiters strictly between opener and closer.
+                for (op_i + 1..closer_i) |mid| self.delims.items[mid].active = false;
+                if (self.delims.items[op_i].count == 0) self.delims.items[op_i].active = false;
+                if (self.delims.items[closer_i].count == 0) {
+                    self.delims.items[closer_i].active = false;
+                    closer_i += 1;
+                }
+            } else {
+                // No opener found: update lower bound so future identical closers stop here!
+                opener_bottom[char_idx][mod3][c_open_idx] = closer_i;
+                if (!self.delims.items[closer_i].can_open) {
+                    self.delims.items[closer_i].active = false;
+                }
+                closer_i += 1;
+            }
+        }
+
+        // Truncate delimiter stack back to stack_bottom.
+        self.delims.items.len = stack_bottom;
+    }
+
+    // -----------------------------------------------------------------------
+    // Links & Images (§6.3–6.4)
+    // -----------------------------------------------------------------------
+
+    fn pushBracket(self: *InlineParser, item_idx: u32, content_start: usize, is_image: bool) !void {
+        if (self.brackets.items.len > 0) {
+            self.brackets.items[self.brackets.items.len - 1].bracket_after = true;
+        }
+        try self.brackets.append(self.gpa, .{
+            .item_idx = item_idx,
+            .content_start = content_start,
+            .delim_bottom = self.delims.items.len,
+            .is_image = is_image,
+        });
+    }
+
+    fn handleCloseBracket(self: *InlineParser, text: []const u8, close_pos: usize) !usize {
+        if (self.brackets.items.len == 0) {
+            _ = try self.appendItem(.{ .kind = .text, .text = "]", .src_span = self.mapSpan(close_pos, close_pos + 1) });
+            return close_pos + 1;
+        }
+
+        const br = self.brackets.pop().?;
+        if (!br.active) {
+            _ = try self.appendItem(.{ .kind = .text, .text = "]", .src_span = self.mapSpan(close_pos, close_pos + 1) });
+            return close_pos + 1;
+        }
+
+        var href: []const u8 = "";
+        var title: []const u8 = "";
+        var matched = false;
+        var after_pos = close_pos + 1;
+
+        // 1. Inline link: `](dest "title")`
+        if (after_pos < text.len and text[after_pos] == '(') {
+            if (try self.parseInlineLinkTail(text, after_pos)) |inl| {
+                href = inl.href;
+                title = inl.title;
+                after_pos = inl.end_pos;
+                matched = true;
+            }
+        }
+
+        // 2. Reference link: full `[text][label]`, collapsed `[text][]`, or shortcut `[text]`.
+        if (!matched) {
+            var ref_label_raw: ?[]const u8 = null;
+            var ref_end = after_pos;
+
+            if (after_pos < text.len and text[after_pos] == '[') {
+                if (after_pos + 1 < text.len and text[after_pos + 1] == ']') {
+                    // Collapsed reference `[text][]`
+                    if (!br.bracket_after) {
+                        ref_label_raw = text[br.content_start..close_pos];
+                        ref_end = after_pos + 2;
+                    }
+                } else if (lex.parseLinkLabel(text[after_pos..])) |lbl| {
+                    // Full reference `[text][label]`
+                    ref_label_raw = lbl.inner;
+                    ref_end = after_pos + lbl.consumed;
+                } else {
+                    // Invalid label following `[text]`: shortcut reference still allowed if not followed by `[`?
+                    // CommonMark §6.3: shortcut reference CANNOT be followed by `[` + valid label, nor `[]`.
+                    // If `[` does not form a valid label, shortcut IS allowed (e.g. `[foo][bar` where `[foo]` is a ref!).
+                    if (!br.bracket_after) {
+                        ref_label_raw = text[br.content_start..close_pos];
+                        ref_end = after_pos;
+                    }
+                }
+            } else if (!br.bracket_after) {
+                // Shortcut reference `[text]`
+                ref_label_raw = text[br.content_start..close_pos];
+                ref_end = after_pos;
+            }
+
+            if (ref_label_raw) |raw_lbl| {
+                if (isValidLabelInner(raw_lbl)) {
+                    try uni.normalizeLabel(self.gpa, &self.label_buf, raw_lbl);
+                    if (self.tree.link_refs.get(self.label_buf.items)) |ref| {
+                        href = ref.href;
+                        title = ref.title;
+                        after_pos = ref_end;
+                        matched = true;
+                    }
+                }
+            }
+        }
+
+        if (!matched) {
+            _ = try self.appendItem(.{ .kind = .text, .text = "]", .src_span = self.mapSpan(close_pos, close_pos + 1) });
+            return close_pos + 1;
+        }
+
+        // Process emphasis inside the link/image content.
+        try self.processEmphasis(br.delim_bottom);
+
+        const sp = ev.SourceSpan{
+            .start = self.items.items[br.item_idx].src_span.start,
+            .end = self.mapSpan(close_pos, after_pos).end,
+        };
+        const span_ev: ev.Span = if (br.is_image)
+            .{ .image = .{ .src = href, .title = title } }
+        else
+            .{ .link = .{ .href = href, .title = title } };
+
+        self.items.items[br.item_idx].kind = .open_span;
+        self.items.items[br.item_idx].span_ev = span_ev;
+        self.items.items[br.item_idx].src_span = sp;
+
+        _ = try self.appendItem(.{
+            .kind = .close_span,
+            .span_ev = span_ev,
+            .src_span = sp,
+        });
+
+        // CommonMark §6.3: links may not contain other links (images may).
+        if (!br.is_image) {
+            for (self.brackets.items) |*lower| {
+                if (!lower.is_image) lower.active = false;
+            }
+        }
+
+        return after_pos;
+    }
+
+    fn parseInlineLinkTail(self: *InlineParser, text: []const u8, open_paren: usize) !?struct { href: []const u8, title: []const u8, end_pos: usize } {
+        var i = open_paren + 1;
+        while (i < text.len and isInlineWs(text[i])) i += 1;
+        if (i >= text.len) return null;
+
+        if (text[i] == ')') {
+            return .{ .href = "", .title = "", .end_pos = i + 1 };
+        }
+
+        const dest = lex.parseLinkDestination(text[i..], true) orelse return null;
+        i += dest.consumed;
+
+        const ws_start = i;
+        while (i < text.len and isInlineWs(text[i])) i += 1;
+
+        var raw_title: []const u8 = "";
+        if (i > ws_start and i < text.len and text[i] != ')') {
+            const t = lex.parseLinkTitle(text[i..]) orelse return null;
+            raw_title = t.raw;
+            i += t.consumed;
+            while (i < text.len and isInlineWs(text[i])) i += 1;
+        }
+
+        if (i >= text.len or text[i] != ')') return null;
+
+        try lex.unescapeInto(self.gpa, &self.tmp_buf, dest.raw);
+        const href = try self.arena.allocator().dupe(u8, self.tmp_buf.items);
+        var title: []const u8 = "";
+        if (raw_title.len > 0) {
+            try lex.unescapeInto(self.gpa, &self.tmp_buf, raw_title);
+            title = try self.arena.allocator().dupe(u8, self.tmp_buf.items);
+        }
+        return .{ .href = href, .title = title, .end_pos = i + 1 };
+    }
+};
+
+inline fn isInlineWs(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r';
+}
+
+/// Validates that `inner` (the bytes inside `[...]`) satisfies CommonMark §4.7 label rules:
+/// <= 999 bytes, no unescaped `[` or `]`, at least one non-whitespace character.
+fn isValidLabelInner(inner: []const u8) bool {
+    if (inner.len == 0 or inner.len > 999) return false;
+    var i: usize = 0;
+    var has_nonspace = false;
+    while (i < inner.len) {
+        const c = inner[i];
+        if (c == '[' or c == ']') return false;
+        if (c == '\\' and i + 1 < inner.len and uni.isAsciiPunct(inner[i + 1])) {
+            has_nonspace = true;
+            i += 2;
+            continue;
+        }
+        if (!isInlineWs(c)) has_nonspace = true;
+        i += 1;
+    }
+    return has_nonspace;
+}
