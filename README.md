@@ -10,6 +10,7 @@ A fast, pure-Zig Markdown parser with zero C dependencies and guaranteed $O(n)$ 
 ## Build & Test
 
 ```powershell
-zig build test       # unit tests
-zig build spec       # CommonMark 0.31.2 (652 tests) + GFM extensions spec runner
+zig build test                       # unit tests (including pathological O(n) stress tests)
+zig build spec                       # CommonMark 0.31.2 (652/652) + GFM extensions (30/30)
+zig build bench -Doptimize=ReleaseFast  # throughput and O(n) scaling benchmarks
 ```
