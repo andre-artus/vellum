@@ -2,6 +2,8 @@
 
 A fast, pure-Zig Markdown parser with zero C or OS dependencies and guaranteed $O(n)$ worst-case time.
 
+Design principles (spec conformance, $O(n)$ safety, core vs. extensions, streaming API): [docs/principles.md](docs/principles.md).
+
 - **Core (`src/`)**: Full **CommonMark 0.31.2** (652/652 spec tests) + **GitHub Flavored Markdown** (tables, strikethrough, task lists, extended autolinks, tagfilter — 30/30 `cmark-gfm` extension tests) + all 2,125 WHATWG HTML5 named character references + Unicode `P`/`S` punctuation and full Unicode case folding.
 - **Opt-in extensions (`src/ext/`)**:
   - `front_matter`: YAML (`---`) / TOML (`+++`) extraction at document start (with unclosed-block diagnostics)
