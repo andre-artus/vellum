@@ -12,7 +12,7 @@ Design principles (spec conformance, $O(n)$ safety, core vs. extensions, streami
   - `wikilinks`: Obsidian `[[target]]` and `[[target|label]]`
   - `callouts`: GitHub alerts (`> [!NOTE]`) and Obsidian callouts (`> [!tip]- Custom *title*`) with inline-parsed `callout_title`
   - `raw_latex`: Pandoc raw LaTeX blocks (`\begin{align}`, `\begin{tcolorbox}`, `\begin{tikzpicture}`, `\newpage`, etc.)
-- **Zero-overhead comptime push-event API**: `vellum.parse(gpa, src, options, handler)` streams block, span, and text events with exact UTF-8 byte `SourceSpan`s directly to your handler without allocating an intermediate inline AST.
+- **Zero-overhead comptime push-event API**: `vellum.parse(gpa, src, options, handler)` streams block, span, and text events with exact UTF-8 byte `SourceSpan`s directly to your handler without allocating an intermediate inline AST (`Block.list_item` also exposes `task_mark_offset` for in-place GFM checkbox toggling).
 - **Built-in consumers**: `vellum.renderHtml(...)` and `vellum.parseAst(...)` (optional flat-arena AST).
 
 ## Using `vellum`

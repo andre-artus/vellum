@@ -75,6 +75,7 @@ pub const BlockNode = struct {
     list_req_indent: u16 = 0,
     is_task: bool = false,
     task_checked: bool = false,
+    task_mark_offset: u32 = 0,
 
     // Heading:
     heading_level: u8 = 0,
@@ -1209,6 +1210,7 @@ const Parser = struct {
             {
                 n.is_task = true;
                 n.task_checked = (s[1] != ' ');
+                n.task_mark_offset = ls.start + 1;
                 ls.start += 4;
             }
         }

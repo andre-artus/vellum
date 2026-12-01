@@ -248,3 +248,91 @@ test "pathological inputs remain O(n) and bounded depth" {
         try std.testing.expect(html_out.len > 0);
     }
 }
+
+test "task list items expose exact UTF-8 task_mark_offset" {
+    const gpa = std.testing.allocator;
+    const src =
+        "# Résumé — tasks\r\n" ++
+        "\r\n" ++
+        "- plain item\r\n" ++
+        "- [ ] top unchecked\r\n" ++
+        "- [x] top checked\r\n" ++
+        "1. [X] ordered uppercase\r\n" ++
+        "  - [ ] nested space\r\n" ++
+        "\t-\t[x] nested tab\r\n" ++
+        "\r\n" ++
+        "> - [ ] quoted task\r\n" ++
+        "> > - [X] deeply quoted\r\n" ++
+        "\r\n" ++
+        "> [!NOTE] Callout\r\n" ++
+        "> - [ ] callout task\r\n";
+
+    const ItemRec = struct {
+        is_task: bool,
+        checked: bool,
+        offset: u32,
+    };
+
+    const Collector = struct {
+        gpa: std.mem.Allocator,
+        items: std.ArrayList(ItemRec) = .empty,
+
+        pub fn enterBlock(self: *@This(), block: Block, _: SourceSpan) !void {
+            if (block == .list_item) {
+                const li = block.list_item;
+                try self.items.append(self.gpa, .{
+                    .is_task = li.is_task,
+                    .checked = li.checked,
+                    .offset = li.task_mark_offset,
+                });
+            }
+        }
+        pub fn leaveBlock(_: *@This(), _: Block, _: SourceSpan) !void {}
+        pub fn enterSpan(_: *@This(), _: Span, _: SourceSpan) !void {}
+        pub fn leaveSpan(_: *@This(), _: Span, _: SourceSpan) !void {}
+        pub fn text(_: *@This(), _: TextKind, _: []const u8, _: SourceSpan) !void {}
+    };
+
+    var col: Collector = .{ .gpa = gpa };
+    defer col.items.deinit(gpa);
+    try parse(gpa, src, .{ .extensions = .obsidian }, &col);
+
+    const expected = [_]struct { is_task: bool, checked: bool, win: []const u8 }{
+        .{ .is_task = false, .checked = false, .win = "" },
+        .{ .is_task = true, .checked = false, .win = "[ ]" },
+        .{ .is_task = true, .checked = true, .win = "[x]" },
+        .{ .is_task = true, .checked = true, .win = "[X]" },
+        .{ .is_task = true, .checked = false, .win = "[ ]" },
+        .{ .is_task = true, .checked = true, .win = "[x]" },
+        .{ .is_task = true, .checked = false, .win = "[ ]" },
+        .{ .is_task = true, .checked = true, .win = "[X]" },
+        .{ .is_task = true, .checked = false, .win = "[ ]" },
+    };
+
+    try std.testing.expectEqual(expected.len, col.items.items.len);
+    for (expected, col.items.items) |exp, got| {
+        try std.testing.expectEqual(exp.is_task, got.is_task);
+        try std.testing.expectEqual(exp.checked, got.checked);
+        if (!exp.is_task) {
+            try std.testing.expectEqual(@as(u32, 0), got.offset);
+        } else {
+            try std.testing.expect(got.offset >= 1 and got.offset + 2 <= src.len);
+            try std.testing.expectEqualStrings(exp.win, src[got.offset - 1 .. got.offset + 2]);
+        }
+    }
+
+    // Also verify parseAst preserves task_mark_offset.
+    var doc = try parseAst(gpa, src, .{ .extensions = .obsidian });
+    defer doc.deinit();
+    var ast_idx: usize = 0;
+    for (doc.nodes.items) |node| {
+        if (node.kind == .block and node.kind.block == .list_item) {
+            const li = node.kind.block.list_item;
+            try std.testing.expectEqual(col.items.items[ast_idx].is_task, li.is_task);
+            try std.testing.expectEqual(col.items.items[ast_idx].checked, li.checked);
+            try std.testing.expectEqual(col.items.items[ast_idx].offset, li.task_mark_offset);
+            ast_idx += 1;
+        }
+    }
+    try std.testing.expectEqual(expected.len, ast_idx);
+}

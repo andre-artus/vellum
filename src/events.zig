@@ -107,6 +107,8 @@ pub const Block = union(enum) {
     list_item: struct {
         is_task: bool = false,
         checked: bool = false,
+        /// Exact UTF-8 byte offset of `' '` / `'x'` / `'X'` inside `[ ]` / `[x]` when `is_task` is true.
+        task_mark_offset: u32 = 0,
     },
     thematic_break,
     heading: struct { level: u8 }, // 1..6

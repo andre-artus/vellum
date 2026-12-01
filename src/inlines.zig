@@ -208,6 +208,7 @@ pub const InlineParser = struct {
                 const blk: ev.Block = .{ .list_item = .{
                     .is_task = n.is_task,
                     .checked = n.task_checked,
+                    .task_mark_offset = n.task_mark_offset,
                 } };
                 try handler.enterBlock(blk, n.source);
                 try self.emitChildren(idx, handler);
