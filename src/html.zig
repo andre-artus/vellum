@@ -98,9 +98,15 @@ pub const Renderer = struct {
             },
             .heading => |h| {
                 try self.ensureNewline();
-                var buf: [8]u8 = undefined;
-                const s = std.fmt.bufPrint(&buf, "<h{d}>", .{h.level}) catch unreachable;
+                var buf: [16]u8 = undefined;
+                const s = std.fmt.bufPrint(&buf, "<h{d}", .{h.level}) catch unreachable;
                 try self.write(s);
+                if (h.id.len > 0) {
+                    try self.write(" id=\"");
+                    try self.writeEscaped(h.id);
+                    try self.writeByte('"');
+                }
+                try self.writeByte('>');
             },
             .code_block => |cb| {
                 try self.ensureNewline();
@@ -160,6 +166,12 @@ pub const Renderer = struct {
                 try self.write("\">\n");
                 try self.tight_stack.append(self.gpa, false);
             },
+            .anchor => |an| {
+                try self.ensureNewline();
+                try self.write("<a id=\"");
+                try self.writeEscaped(an.id);
+                try self.write("\"></a>\n");
+            },
         }
     }
 
@@ -172,7 +184,7 @@ pub const Renderer = struct {
                     self.footnotes_open = false;
                 }
             },
-            .front_matter, .thematic_break => {},
+            .front_matter, .thematic_break, .anchor => {},
             .callout_title => try self.write("</div>\n"),
             .block_quote, .callout => {
                 if (self.tight_stack.items.len > 0) _ = self.tight_stack.pop();
@@ -294,6 +306,11 @@ pub const Renderer = struct {
                 const s = std.fmt.bufPrint(&ib, "\" data-footnote-ref>{d}</a></sup>", .{fr.index}) catch unreachable;
                 try self.write(s);
             },
+            .anchor => |an| {
+                try self.write(if (an.bracketed) "<span id=\"" else "<a id=\"");
+                try self.writeEscaped(an.id);
+                try self.write(if (an.bracketed) "\">" else "\"></a>");
+            },
         }
     }
 
@@ -322,6 +339,7 @@ pub const Renderer = struct {
             .link, .wikilink => try self.write("</a>"),
             .image, .footnote_ref => {},
             .math_inline, .math_display => try self.write("</span>"),
+            .anchor => |an| if (an.bracketed) try self.write("</span>"),
         }
     }
 

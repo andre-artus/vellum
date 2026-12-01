@@ -13,6 +13,7 @@ const ext_math = @import("ext/math.zig");
 const ext_callouts = @import("ext/callouts.zig");
 const ext_latex = @import("ext/raw_latex.zig");
 const ext_fn = @import("ext/footnotes.zig");
+const ext_anchors = @import("ext/anchors.zig");
 
 pub const none: u32 = std.math.maxInt(u32);
 
@@ -34,6 +35,7 @@ pub const BlockKind = enum(u8) {
     math_block,
     raw_latex,
     footnote_def,
+    anchor,
 };
 
 /// A single line slice belonging to a leaf block, preserving exact source offsets plus
@@ -103,6 +105,10 @@ pub const BlockNode = struct {
     raw_latex_depth: u16 = 0,
     footnote_label: []const u8 = "",
     footnote_saw_blank: bool = false,
+    anchor_id: []const u8 = "",
+    anchor_blank_before: bool = true,
+    anchor_prev_kind: BlockKind = .document,
+    anchor_attach_prev: bool = false,
 };
 
 pub const BlockTree = struct {
@@ -310,6 +316,7 @@ pub fn parseBlocks(gpa: std.mem.Allocator, src: []const u8, options: ev.Options)
     p.computeListTightness();
     if (options.extensions.task_lists) p.detectTaskListItems();
     if (options.extensions.callouts) try p.detectCallouts();
+    if (options.extensions.anchor_attributes) p.resolveBlockAnchors();
 
     return p.tree;
 }
@@ -402,7 +409,7 @@ const Parser = struct {
         if (!n.open) return;
         n.open = false;
         n.end_line = line_num;
-        if (n.source.end < end_off and n.kind != .paragraph and n.kind != .indented_code) {
+        if (n.source.end < end_off and n.kind != .paragraph and n.kind != .indented_code and n.kind != .anchor) {
             n.source.end = end_off;
         }
         if (self.depth > 0) self.depth -= 1;
@@ -552,7 +559,8 @@ const Parser = struct {
                             ((ch == '`' or ch == '~') and matchOpeningFence(rest) != null) or
                             (ch == '<' and matchHtmlBlockStart(rest, false) != null) or
                             ((ch == '*' or ch == '-' or ch == '_') and matchThematicBreak(rest)) or
-                            matchListMarker(cur, true) != null)
+                            matchListMarker(cur, true) != null or
+                            (self.options.extensions.anchor_attributes and ch == '{' and ext_anchors.matchStandaloneLine(rest) != null))
                         {
                             all_matched = false;
                             break;
@@ -766,6 +774,37 @@ const Parser = struct {
                             .start_line = line_num,
                         }, cur.line_start, line_num);
                         break;
+                    }
+                }
+
+                // 4b. Opt-in: Standalone block-level `{#id}` anchor line (cannot interrupt
+                // an open paragraph, matching CommonMark Type 7 HTML block rules).
+                if (self.options.extensions.anchor_attributes and ch == '{') {
+                    const allow_block_anchor = self.node(container).kind != .paragraph and
+                        !(self.node(self.tip).kind == .paragraph and !all_matched);
+                    if (allow_block_anchor) {
+                        if (ext_anchors.matchStandaloneLine(rest)) |anc| {
+                            if (!unmatched_closed) {
+                                try self.closeUnmatchedBlocks(last_matched_container, cur.line_start, line_num);
+                                unmatched_closed = true;
+                            }
+                            const lc = self.node(container).last_child;
+                            const blank_before = (lc == none) or self.node(lc).last_line_blank;
+                            const prev_kind: BlockKind = if (lc != none) self.node(lc).kind else .document;
+                            const base = cur.line_start + @as(u32, @intCast(cur.first_nonspace));
+                            const a_idx = try self.appendChild(container, .{
+                                .kind = .anchor,
+                                .anchor_id = anc.id,
+                                .anchor_blank_before = blank_before,
+                                .anchor_prev_kind = prev_kind,
+                                .source = .{ .start = base, .end = base + @as(u32, @intCast(anc.consumed)) },
+                                .start_line = line_num,
+                            }, cur.line_start, line_num);
+                            try self.finalize(a_idx, cur.line_end, line_num);
+                            self.tip = self.node(a_idx).parent;
+                            self.updateBlankTracking(a_idx, last_matched_container, false, line_num);
+                            return;
+                        }
                     }
                 }
 
@@ -1228,6 +1267,49 @@ const Parser = struct {
             }
         }
         return false;
+    }
+
+    /// Resolves whether standalone block-level `{#id}` lines attach to the preceding block
+    /// (kramdown style: immediately below a block with no blank line before it) or the
+    /// upcoming block (preceded by a blank line/BOF, or immediately above a block after a heading).
+    fn resolveBlockAnchors(self: *Parser) void {
+        for (self.tree.nodes.items) |*parent| {
+            var cur = parent.first_child;
+            while (cur != none) {
+                const n = self.tree.nodes.items[cur];
+                if (n.kind == .anchor) {
+                    var chain_end = cur;
+                    while (self.tree.nodes.items[chain_end].next_sibling != none) {
+                        const nxt_idx = self.tree.nodes.items[chain_end].next_sibling;
+                        const nxt = self.tree.nodes.items[nxt_idx];
+                        if (nxt.kind != .anchor or nxt.anchor_blank_before) break;
+                        chain_end = nxt_idx;
+                    }
+                    const head_node = self.tree.nodes.items[cur];
+                    const tail_node = self.tree.nodes.items[chain_end];
+                    const attach_prev = blk: {
+                        if (head_node.anchor_blank_before) break :blk false;
+                        if (tail_node.next_sibling == none or tail_node.last_line_blank) break :blk true;
+                        if (head_node.anchor_prev_kind == .atx_heading or
+                            head_node.anchor_prev_kind == .setext_heading or
+                            head_node.anchor_prev_kind == .thematic_break)
+                        {
+                            break :blk false;
+                        }
+                        break :blk true;
+                    };
+                    var p = cur;
+                    while (true) {
+                        self.tree.nodes.items[p].anchor_attach_prev = attach_prev;
+                        if (p == chain_end) break;
+                        p = self.tree.nodes.items[p].next_sibling;
+                    }
+                    cur = tail_node.next_sibling;
+                } else {
+                    cur = n.next_sibling;
+                }
+            }
+        }
     }
 };
 

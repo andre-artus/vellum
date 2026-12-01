@@ -38,8 +38,9 @@ pub const Extensions = packed struct(u16) {
     wikilinks: bool = false, // [[target]] / [[target|label]]
     callouts: bool = false, // > [!NOTE] / Obsidian callouts
     raw_latex: bool = false, // Pandoc raw LaTeX blocks (align/tcolorbox/tikzpicture/\newpage)
+    anchor_attributes: bool = false, // {#id} anchor attributes (headings, bracketed spans, inline, standalone)
 
-    _pad: u5 = 0,
+    _pad: u4 = 0,
 
     pub const commonmark: Extensions = .{};
     pub const gfm: Extensions = .{
@@ -59,6 +60,7 @@ pub const Extensions = packed struct(u16) {
         .footnotes = true,
         .callouts = true,
         .raw_latex = true,
+        .anchor_attributes = true,
     };
     pub const obsidian: Extensions = .{
         .tables = true,
@@ -71,6 +73,7 @@ pub const Extensions = packed struct(u16) {
         .wikilinks = true,
         .callouts = true,
         .raw_latex = true,
+        .anchor_attributes = true,
     };
 };
 
@@ -111,7 +114,7 @@ pub const Block = union(enum) {
         task_mark_offset: u32 = 0,
     },
     thematic_break,
-    heading: struct { level: u8 }, // 1..6
+    heading: struct { level: u8, id: []const u8 = "" }, // 1..6
     code_block: struct {
         fenced: bool,
         fence_char: u8 = 0, // '`' or '~'
@@ -136,6 +139,10 @@ pub const Block = union(enum) {
         label: []const u8,
         index: u32, // 1-based reference order
         ref_count: u32 = 1,
+    },
+    anchor: struct {
+        id: []const u8,
+        attach_prev: bool = false,
     },
 };
 
@@ -163,6 +170,10 @@ pub const Span = union(enum) {
         label: []const u8,
         index: u32, // 1-based reference order
         ref_num: u32 = 1, // 1-based occurrence count of this footnote
+    },
+    anchor: struct {
+        id: []const u8,
+        bracketed: bool = false,
     },
 };
 

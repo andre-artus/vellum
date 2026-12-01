@@ -109,7 +109,9 @@ pub fn main(init: std.process.Init) !void {
 
     // Parse GFM extensions.txt (cmark-gfm format: ```````````````````````````````` example [ext...])
     if (filter_example == null) {
-        const gfm_bytes = try std.Io.Dir.cwd().readFileAlloc(io, gfm_path, gpa, .limited(4 * 1024 * 1024));
+        const gfm_bytes_raw = try std.Io.Dir.cwd().readFileAlloc(io, gfm_path, gpa, .limited(4 * 1024 * 1024));
+        defer gpa.free(gfm_bytes_raw);
+        const gfm_bytes = try stripCr(gpa, gfm_bytes_raw);
         defer gpa.free(gfm_bytes);
         var g_total: u32 = 0;
         var g_pass: u32 = 0;
@@ -178,6 +180,14 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
     }
     return false;
+}
+
+fn stripCr(gpa: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (s) |c| {
+        if (c != '\r') try out.append(gpa, c);
+    }
+    return out.toOwnedSlice(gpa);
 }
 
 fn replaceArrowTabs(gpa: std.mem.Allocator, s: []const u8) ![]u8 {

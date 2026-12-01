@@ -107,6 +107,10 @@ fn dupeBlock(a: std.mem.Allocator, b: ev.Block) !ev.Block {
             .foldable = c.foldable,
             .attrs = try a.dupe(u8, c.attrs),
         } },
+        .heading => |h| .{ .heading = .{
+            .level = h.level,
+            .id = if (h.id.len > 0) try a.dupe(u8, h.id) else "",
+        } },
         .code_block => |cb| .{ .code_block = .{
             .fenced = cb.fenced,
             .fence_char = cb.fence_char,
@@ -116,6 +120,7 @@ fn dupeBlock(a: std.mem.Allocator, b: ev.Block) !ev.Block {
         .raw_latex => |rl| .{ .raw_latex = .{ .kind = rl.kind, .env_name = try a.dupe(u8, rl.env_name) } },
         .table => |t| .{ .table = .{ .alignments = try a.dupe(ev.Align, t.alignments) } },
         .footnote_def => |fd| .{ .footnote_def = .{ .label = try a.dupe(u8, fd.label), .index = fd.index } },
+        .anchor => |an| .{ .anchor = .{ .id = try a.dupe(u8, an.id), .attach_prev = an.attach_prev } },
         else => b,
     };
 }
@@ -126,6 +131,7 @@ fn dupeSpan(a: std.mem.Allocator, s: ev.Span) !ev.Span {
         .image => |im| .{ .image = .{ .src = try a.dupe(u8, im.src), .title = try a.dupe(u8, im.title) } },
         .wikilink => |wl| .{ .wikilink = .{ .target = try a.dupe(u8, wl.target) } },
         .footnote_ref => |fr| .{ .footnote_ref = .{ .label = try a.dupe(u8, fr.label), .index = fr.index } },
+        .anchor => |an| .{ .anchor = .{ .id = try a.dupe(u8, an.id), .bracketed = an.bracketed } },
         else => s,
     };
 }

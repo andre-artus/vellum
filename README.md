@@ -12,6 +12,7 @@ Design principles (spec conformance, $O(n)$ safety, core vs. extensions, streami
   - `wikilinks`: Obsidian `[[target]]` and `[[target|label]]`
   - `callouts`: GitHub alerts (`> [!NOTE]`) and Obsidian callouts (`> [!tip]- Custom *title*`) with inline-parsed `callout_title`
   - `raw_latex`: Pandoc raw LaTeX blocks (`\begin{align}`, `\begin{tcolorbox}`, `\begin{tikzpicture}`, `\newpage`, etc.)
+  - `anchor_attributes`: native `{#id}` anchor attributes (Pandoc heading trailing IDs `## Title {#id}`, Pandoc bracketed spans `[text]{#id}`, inline `{#id}`, and kramdown standalone `{#id}` lines)
 - **Zero-overhead comptime push-event API**: `vellum.parse(gpa, src, options, handler)` streams block, span, and text events with exact UTF-8 byte `SourceSpan`s directly to your handler without allocating an intermediate inline AST (`Block.list_item` also exposes `task_mark_offset` for in-place GFM checkbox toggling).
 - **Built-in consumers**: `vellum.renderHtml(...)` and `vellum.parseAst(...)` (optional flat-arena AST).
 
@@ -58,7 +59,7 @@ try vellum.parse(gpa, markdown_src, .{
 | `src/unicode.zig`, `src/unicode_data.zig` | Unicode `P`+`S` punctuation ranges and full case-folding table |
 | `src/html.zig` | Spec-compliant HTML renderer (with GFM tagfilter and footnotes) |
 | `src/ast.zig` | Optional flat-arena AST consumer |
-| `src/ext/` | Opt-in extensions: `frontmatter.zig`, `math.zig`, `footnotes.zig`, `wikilinks.zig`, `callouts.zig`, `raw_latex.zig` |
+| `src/ext/` | Opt-in extensions: `frontmatter.zig`, `math.zig`, `footnotes.zig`, `wikilinks.zig`, `callouts.zig`, `raw_latex.zig`, `anchors.zig` |
 
 ## Build & Test
 

@@ -76,6 +76,7 @@ test {
     _ = inlines;
     _ = html;
     _ = ast;
+    _ = @import("ext/anchors.zig");
 }
 
 test "core smoke: renderHtml and parseAst" {
@@ -247,6 +248,265 @@ test "pathological inputs remain O(n) and bounded depth" {
         defer gpa.free(html_out);
         try std.testing.expect(html_out.len > 0);
     }
+
+    // Pathological inputs with opt-in anchor_attributes enabled must remain O(n).
+    const anchor_cases = [_]struct { rep: []const u8, count: usize }{
+        .{ .rep = "{#", .count = 10_000 },
+        .{ .rep = "{#a ", .count = 10_000 },
+        .{ .rep = "}", .count = 10_000 },
+        .{ .rep = "[", .count = 10_000 },
+        .{ .rep = "]", .count = 10_000 },
+        .{ .rep = "[a]{#b", .count = 5_000 },
+        .{ .rep = "{#a} {#b} ", .count = 5_000 },
+    };
+    for (anchor_cases) |c| {
+        buf.clearRetainingCapacity();
+        for (0..c.count) |_| try buf.appendSlice(gpa, c.rep);
+        const html_out = try renderHtml(gpa, buf.items, .{ .extensions = .obsidian });
+        defer gpa.free(html_out);
+        try std.testing.expect(html_out.len > 0);
+    }
+}
+
+test "anchor_attributes: disabled by default in commonmark and gfm" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\## Title {#id}
+        \\
+        \\[Span]{#sp} and {#mid}
+        \\
+        \\{#line}
+        \\
+    ;
+    const cm = try renderHtml(gpa, src, .{ .extensions = .commonmark });
+    defer gpa.free(cm);
+    try std.testing.expectEqualStrings(
+        "<h2>Title {#id}</h2>\n<p>[Span]{#sp} and {#mid}</p>\n<p>{#line}</p>\n",
+        cm,
+    );
+    const gfm_out = try renderHtml(gpa, src, .{ .extensions = .gfm });
+    defer gpa.free(gfm_out);
+    try std.testing.expectEqualStrings(cm, gfm_out);
+}
+
+test "anchor_attributes: all four forms, html, ast, and exclusions" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\## Perpendicular lines {#perpendicular}
+        \\
+        \\Setext heading {#setext-id}
+        \\===========================
+        \\
+        \\**Definition.** {#def-inline} Two lines are [Perpendicular lines]{#span-id} and **[bold]{#b-id}** and [**inner**]{#i-id}.
+        \\
+        \\{#above-quote}
+        \\> Quoted {#in-quote}
+        \\
+        \\| Name | Val |
+        \\| --- | --- |
+        \\| {#cell-a} Alpha | Beta {#cell-b} |
+        \\{#after-table}
+        \\
+        \\- [ ] {#task-a} Check item {#task-b}
+        \\
+        \\Literal `{#in-code}` and $x {#in-math}$ and $$y {#in-dmath}$$ and <span title="{#in-html}">x</span><!-- {#in-comment} --> and \{#escaped} and \\{#after-bs}.
+        \\
+        \\Invalid {#} {#-bad} {#a b} {a, b} {#unclosed
+        \\
+        \\$$
+        \\z {#in-math-block}
+        \\$$
+        \\
+        \\    {#indented-code}
+        \\
+        \\```
+        \\{#fenced-code}
+        \\```
+        \\
+        \\[link](https://example.com) and [ref][r1] and [outer [in]{#in-link}](https://example.org) and [[wrapped](https://w.org)]{#wrap-id}.
+        \\
+        \\[r1]: https://ref.example
+        \\
+    ;
+    const out = try renderHtml(gpa, src, .{ .extensions = .obsidian });
+    defer gpa.free(out);
+    try std.testing.expectEqualStrings(
+        \\<h2 id="perpendicular">Perpendicular lines</h2>
+        \\<h1 id="setext-id">Setext heading</h1>
+        \\<p><strong>Definition.</strong> <a id="def-inline"></a>Two lines are <span id="span-id">Perpendicular lines</span> and <strong><span id="b-id">bold</span></strong> and <span id="i-id"><strong>inner</strong></span>.</p>
+        \\<a id="above-quote"></a>
+        \\<blockquote>
+        \\<p>Quoted<a id="in-quote"></a></p>
+        \\</blockquote>
+        \\<table>
+        \\<thead>
+        \\<tr>
+        \\<th>Name</th>
+        \\<th>Val</th>
+        \\</tr>
+        \\</thead>
+        \\<tbody>
+        \\<tr>
+        \\<td><a id="cell-a"></a>Alpha</td>
+        \\<td>Beta<a id="cell-b"></a></td>
+        \\</tr>
+        \\</tbody>
+        \\</table>
+        \\<a id="after-table"></a>
+        \\<ul>
+        \\<li><input type="checkbox" disabled="" /> <a id="task-a"></a>Check item<a id="task-b"></a></li>
+        \\</ul>
+        \\<p>Literal <code>{#in-code}</code> and <span class="math-inline">x {#in-math}</span> and <span class="math-display">y {#in-dmath}</span> and <span title="{#in-html}">x</span><!-- {#in-comment} --> and {#escaped} and \<a id="after-bs"></a>.</p>
+        \\<p>Invalid {#} {#-bad} {#a b} {a, b} {#unclosed</p>
+        \\<div class="math-display">z {#in-math-block}
+        \\</div>
+        \\<pre><code>{#indented-code}
+        \\</code></pre>
+        \\<pre><code>{#fenced-code}
+        \\</code></pre>
+        \\<p><a href="https://example.com">link</a> and <a href="https://ref.example">ref</a> and <a href="https://example.org">outer <span id="in-link">in</span></a> and <span id="wrap-id"><a href="https://w.org">wrapped</a></span>.</p>
+        \\
+    , out);
+
+    // Verify AST preservation and attach_prev semantics.
+    var doc = try parseAst(gpa, src, .{ .extensions = .obsidian });
+    defer doc.deinit();
+
+    var saw_heading_id = false;
+    var saw_above_quote = false;
+    var saw_after_table = false;
+    var saw_span_id = false;
+    var saw_def_inline = false;
+    for (doc.nodes.items) |node| {
+        switch (node.kind) {
+            .block => |b| switch (b) {
+                .heading => |h| if (std.mem.eql(u8, h.id, "perpendicular")) {
+                    saw_heading_id = true;
+                },
+                .anchor => |an| {
+                    if (std.mem.eql(u8, an.id, "above-quote")) {
+                        try std.testing.expect(!an.attach_prev);
+                        saw_above_quote = true;
+                    }
+                    if (std.mem.eql(u8, an.id, "after-table")) {
+                        try std.testing.expect(an.attach_prev);
+                        saw_after_table = true;
+                    }
+                },
+                else => {},
+            },
+            .span => |s| switch (s) {
+                .anchor => |an| {
+                    if (std.mem.eql(u8, an.id, "span-id")) {
+                        try std.testing.expect(an.bracketed);
+                        saw_span_id = true;
+                    }
+                    if (std.mem.eql(u8, an.id, "def-inline")) {
+                        try std.testing.expect(!an.bracketed);
+                        saw_def_inline = true;
+                    }
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(saw_heading_id);
+    try std.testing.expect(saw_above_quote);
+    try std.testing.expect(saw_after_table);
+    try std.testing.expect(saw_span_id);
+    try std.testing.expect(saw_def_inline);
+}
+
+test "anchor_attributes: exact SourceSpans, heading exclusions, and multiline tidying" {
+    const gpa = std.testing.allocator;
+    const src =
+        "## Code `{#not-id}`\n" ++
+        "## Escaped \\{#not-id}\n" ++
+        "## [Bracketed]{#br}\n" ++
+        "{#top}\n" ++
+        "Line 1\n" ++
+        "{#mid}\n" ++
+        "Line 2\n" ++
+        "{#bot}\n";
+
+    const Rec = struct { id: []const u8, slice: []const u8 };
+    const Collector = struct {
+        gpa: std.mem.Allocator,
+        arena: std.heap.ArenaAllocator,
+        src: []const u8,
+        items: std.ArrayList(Rec) = .empty,
+
+        pub fn enterBlock(self: *@This(), block: Block, span: SourceSpan) !void {
+            switch (block) {
+                .anchor => |an| try self.items.append(self.gpa, .{
+                    .id = try self.arena.allocator().dupe(u8, an.id),
+                    .slice = span.slice(self.src),
+                }),
+                .heading => |h| if (h.id.len > 0) try self.items.append(self.gpa, .{
+                    .id = try self.arena.allocator().dupe(u8, h.id),
+                    .slice = span.slice(self.src),
+                }),
+                else => {},
+            }
+        }
+        pub fn leaveBlock(_: *@This(), _: Block, _: SourceSpan) !void {}
+        pub fn enterSpan(self: *@This(), sp: Span, span: SourceSpan) !void {
+            if (sp == .anchor) {
+                try self.items.append(self.gpa, .{
+                    .id = try self.arena.allocator().dupe(u8, sp.anchor.id),
+                    .slice = span.slice(self.src),
+                });
+            }
+        }
+        pub fn leaveSpan(_: *@This(), _: Span, _: SourceSpan) !void {}
+        pub fn text(_: *@This(), _: TextKind, _: []const u8, _: SourceSpan) !void {}
+    };
+
+    var col: Collector = .{ .gpa = gpa, .arena = .init(gpa), .src = src };
+    defer col.arena.deinit();
+    defer col.items.deinit(gpa);
+    try parse(gpa, src, .{ .extensions = .obsidian }, &col);
+
+    try std.testing.expectEqual(@as(usize, 4), col.items.items.len);
+    try std.testing.expectEqualStrings("br", col.items.items[0].id);
+    try std.testing.expectEqualStrings("[Bracketed]{#br}", col.items.items[0].slice);
+    try std.testing.expectEqualStrings("top", col.items.items[1].id);
+    try std.testing.expectEqualStrings("{#top}", col.items.items[1].slice);
+    try std.testing.expectEqualStrings("mid", col.items.items[2].id);
+    try std.testing.expectEqualStrings("{#mid}", col.items.items[2].slice);
+    try std.testing.expectEqualStrings("bot", col.items.items[3].id);
+    try std.testing.expectEqualStrings("{#bot}", col.items.items[3].slice);
+
+    const html_out = try renderHtml(gpa, src, .{ .extensions = .obsidian });
+    defer gpa.free(html_out);
+    try std.testing.expectEqualStrings(
+        "<h2>Code <code>{#not-id}</code></h2>\n" ++
+            "<h2>Escaped {#not-id}</h2>\n" ++
+            "<h2><span id=\"br\">Bracketed</span></h2>\n" ++
+            "<a id=\"top\"></a>\n" ++
+            "<p>Line 1\n<a id=\"mid\"></a>Line 2<a id=\"bot\"></a></p>\n",
+        html_out,
+    );
+
+    const extra =
+        "## *Formatted* title {#fmt-h}\n" ++
+        "## {#only-h}\n" ++
+        "[*unmatched]{#sp1}* and [a [b]{#sp2}]{#sp3}\n" ++
+        "> [!NOTE] Title {#ct}\n" ++
+        "> {#cb} Body\n";
+    const extra_html = try renderHtml(gpa, extra, .{ .extensions = .obsidian });
+    defer gpa.free(extra_html);
+    try std.testing.expectEqualStrings(
+        "<h2 id=\"fmt-h\"><em>Formatted</em> title</h2>\n" ++
+            "<h2 id=\"only-h\"></h2>\n" ++
+            "<p><span id=\"sp1\">*unmatched</span>* and <span id=\"sp3\">a <span id=\"sp2\">b</span></span></p>\n" ++
+            "<blockquote class=\"callout\" data-callout=\"NOTE\">\n" ++
+            "<div class=\"callout-title\">Title<a id=\"ct\"></a></div>\n" ++
+            "<p><a id=\"cb\"></a>Body</p>\n" ++
+            "</blockquote>\n",
+        extra_html,
+    );
 }
 
 test "task list items expose exact UTF-8 task_mark_offset" {
