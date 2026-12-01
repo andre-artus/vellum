@@ -25,8 +25,8 @@ interactive viewers, linters, and converters. This page states the design princi
 - **Core (`src/`)** focuses strictly on standard Markdown: CommonMark 0.31.2 + GFM (tables, strikethrough,
   task lists, extended autolinks, tagfilter) + HTML5 entities.
 - **Extras (`src/ext/`)** are isolated, opt-in modules (`front_matter`, `math`, `footnotes`, `wikilinks`,
-  `callouts`, `raw_latex`) toggled via `Extensions` flags. Disabled extensions impose zero runtime cost and
-  never alter CommonMark semantics.
+  `callouts`, `raw_latex`, `anchor_attributes`) toggled via `Extensions` flags. Disabled extensions impose zero
+  runtime cost and never alter CommonMark semantics.
 - **Host applications wire them together:** `vellum` parses syntax and emits structured events; presentation
   policy (HTML rendering, DirectWrite runs, callout styling, link resolution) belongs to the consumer.
 
