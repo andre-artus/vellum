@@ -18,6 +18,8 @@ pub fn emitWithAutolinks(
     // Scan straight to the next trigger byte; if none exist, emit the whole slice in one call.
     var pos: usize = 0;
     var text_start: usize = 0;
+    // Memoize the end of the last failed `www.` domain run so repeated `_www.` runs stay O(n).
+    var www_failed_end: usize = 0;
 
     while (pos < s.len) {
         pos = std.mem.indexOfAnyPos(u8, s, pos, "@:.") orelse break;
@@ -28,15 +30,17 @@ pub fn emitWithAutolinks(
 
         if (c == '.') {
             // Check `www.` ending at `pos` (`pos >= 3` and `s[pos-3..pos+1]` is "www.")
-            if (pos >= text_start + 3 and
+            if (pos >= www_failed_end and
+                pos >= text_start + 3 and
                 (s[pos - 3] == 'w' or s[pos - 3] == 'W') and
                 (s[pos - 2] == 'w' or s[pos - 2] == 'W') and
                 (s[pos - 1] == 'w' or s[pos - 1] == 'W') and
                 isUrlLeftBoundary(s, pos - 3))
             {
                 const st = pos - 3;
-                if (matchWww(s[st..])) |len| {
-                    matched = .{ .start = st, .len = len, .prefix = .http };
+                switch (matchWww(s[st..])) {
+                    .ok => |len| matched = .{ .start = st, .len = len, .prefix = .http },
+                    .fail => |fail_end| www_failed_end = @max(www_failed_end, st + fail_end),
                 }
             }
         } else if (c == ':') {
@@ -129,16 +133,27 @@ fn isSchemeLeftBoundary(s: []const u8, pos: usize) bool {
     return !std.ascii.isAlphanumeric(prev);
 }
 
-fn matchWww(s: []const u8) ?usize {
-    const dom_end = scanDomain(s, 4, true) orelse return null;
+const DomainResult = union(enum) {
+    ok: usize,
+    fail: usize,
+};
+
+fn matchWww(s: []const u8) DomainResult {
+    const dom_end = switch (scanDomain(s, 4, true)) {
+        .ok => |e| e,
+        .fail => |e| return .{ .fail = e },
+    };
     const raw_end = scanUrlPath(s, dom_end);
     const trimmed = trimUrlEnd(s[0..raw_end]);
-    if (trimmed <= 4) return null;
-    return trimmed;
+    if (trimmed <= 4) return .{ .fail = dom_end };
+    return .{ .ok = trimmed };
 }
 
 fn matchHttpUrl(s: []const u8, after_scheme: usize) ?usize {
-    const dom_end = scanDomain(s, after_scheme, false) orelse return null;
+    const dom_end = switch (scanDomain(s, after_scheme, false)) {
+        .ok => |e| e,
+        .fail => return null,
+    };
     const raw_end = scanUrlPath(s, dom_end);
     const trimmed = trimUrlEnd(s[0..raw_end]);
     if (trimmed <= after_scheme) return null;
@@ -148,7 +163,7 @@ fn matchHttpUrl(s: []const u8, after_scheme: usize) ?usize {
 /// Scans a GFM extended autolink domain starting at `s[start]`.
 /// Enforces: valid domain chars (alnum, '-', '_', '.', UTF-8 >= 0x80), no empty segments,
 /// at least one '.' if `require_dot`, and NO '_' in the last two dot-separated segments.
-fn scanDomain(s: []const u8, start: usize, require_dot: bool) ?usize {
+fn scanDomain(s: []const u8, start: usize, require_dot: bool) DomainResult {
     var i = start;
     var last_dot: usize = start;
     var prev_dot: usize = start;
@@ -173,16 +188,16 @@ fn scanDomain(s: []const u8, start: usize, require_dot: bool) ?usize {
         }
     }
 
-    if (i == start or seg_len == 0) return null;
-    if (require_dot and dots == 0) return null;
+    if (i == start or seg_len == 0) return .{ .fail = i };
+    if (require_dot and dots == 0) return .{ .fail = i };
 
-    if (std.mem.indexOfScalar(u8, s[last_dot..i], '_') != null) return null;
+    if (std.mem.indexOfScalar(u8, s[last_dot..i], '_') != null) return .{ .fail = i };
     if (dots >= 1) {
         const second_last = s[prev_dot .. last_dot - 1];
-        if (std.mem.indexOfScalar(u8, second_last, '_') != null) return null;
+        if (std.mem.indexOfScalar(u8, second_last, '_') != null) return .{ .fail = i };
     }
 
-    return i;
+    return .{ .ok = i };
 }
 
 inline fn isDomainChar(c: u8) bool {
@@ -202,6 +217,10 @@ fn scanUrlPath(s: []const u8, start: usize) usize {
 /// GFM §6.9 trailing punctuation, unbalanced `)`, and trailing `&entity;` trimming.
 fn trimUrlEnd(s: []const u8) usize {
     var end = s.len;
+    // Count parentheses lazily once so stripping many trailing `)` stays O(n) instead of O(n^2).
+    var parens_counted = false;
+    var opens: usize = 0;
+    var closes: usize = 0;
     while (end > 0) {
         const last = s[end - 1];
         switch (last) {
@@ -210,12 +229,14 @@ fn trimUrlEnd(s: []const u8) usize {
                 continue;
             },
             ')' => {
-                var opens: usize = 0;
-                var closes: usize = 0;
-                for (s[0..end]) |ch| {
-                    if (ch == '(') opens += 1 else if (ch == ')') closes += 1;
+                if (!parens_counted) {
+                    for (s[0..end]) |ch| {
+                        if (ch == '(') opens += 1 else if (ch == ')') closes += 1;
+                    }
+                    parens_counted = true;
                 }
                 if (closes > opens) {
+                    closes -= 1;
                     end -= 1;
                     continue;
                 }

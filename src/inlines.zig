@@ -22,6 +22,8 @@ const none: u32 = std.math.maxInt(u32);
 
 const ItemKind = enum(u8) {
     text,
+    /// Backslash-escaped ASCII punctuation; kept separate from `.text` so GFM autolinks do not coalesce across escapes.
+    escaped_text,
     code,
     html,
     math,
@@ -55,7 +57,9 @@ const Delim = struct {
     count: u32,
     can_open: bool,
     can_close: bool,
-    active: bool = true,
+    // Intrusive doubly-linked links populated in processEmphasis so consumed/intervening delims unlink in O(1).
+    prev: u32 = none,
+    next: u32 = none,
 };
 
 const Bracket = struct {
@@ -71,6 +75,20 @@ const Bracket = struct {
 const LineMap = struct {
     buf_start: u32,
     src_start: u32,
+    src_end: u32,
+};
+
+const SpanSegment = struct {
+    body_start: u32,
+    body_end: u32,
+    src_start: u32,
+    src_end: u32,
+};
+
+const FootnotePhase = enum(u8) {
+    body,
+    prepass,
+    emit_defs,
 };
 
 const RefFootnote = struct {
@@ -78,7 +96,9 @@ const RefFootnote = struct {
     node_idx: u32,
     inline_content: []const u8 = "",
     inline_span: ev.SourceSpan = .{},
+    inline_content_start: u32 = 0,
     ref_count: u32 = 0,
+    emitted_count: u32 = 0,
 };
 
 pub const InlineParser = struct {
@@ -106,17 +126,27 @@ pub const InlineParser = struct {
     ref_footnotes: std.ArrayList(RefFootnote) = .empty,
     ref_footnote_map: std.StringHashMapUnmanaged(u32) = .empty,
     inline_fn_counter: u32 = 0,
+    footnote_phase: FootnotePhase = .body,
     is_subdoc: bool = false,
+    // Subdocument link to top-level parser (for tcolorbox depth cap, shared footnotes/link refs, and span remapping).
+    parent_parser: ?*InlineParser = null,
+    tcolorbox_depth: u32 = 0,
+    span_segments: []const SpanSegment = &.{},
 
     // O(n) failure-position caches per block:
     backtick_failed: [64]usize = @splat(0),
-    backtick_long_failed: usize = 0,
+    // Per-length failure map for >= 64-backtick runs so one unclosed run does not suppress other lengths.
+    backtick_long_failed: std.AutoHashMapUnmanaged(usize, usize) = .empty,
     backtick_dirty: bool = false,
     arena_dirty: bool = false,
     html_failed: [6]usize = @splat(0), // 0=open, 1=close, 2=comment, 3=pi, 4=decl, 5=cdata
     math_failed_single: usize = 0,
     math_failed_double: usize = 0,
     wikilink_failed: usize = 0,
+    // Lazily populated sorted offsets of unclosed `[` brackets for O(n) inline footnote `^[` failure handling.
+    unclosed_inline_fn_built: bool = false,
+    unclosed_inline_fn_cursor: usize = 0,
+    unclosed_inline_fn_brackets: std.ArrayList(usize) = .empty,
     saw_standalone_anchor: bool = false,
     special: [256]bool = @splat(false),
 
@@ -150,8 +180,26 @@ pub const InlineParser = struct {
         self.cell_unesc.deinit(self.gpa);
         self.ref_footnotes.deinit(self.gpa);
         self.ref_footnote_map.deinit(self.gpa);
+        self.backtick_long_failed.deinit(self.gpa);
+        self.unclosed_inline_fn_brackets.deinit(self.gpa);
         self.arena.deinit();
         self.fn_arena.deinit();
+    }
+
+    fn rootParser(self: *InlineParser) *InlineParser {
+        return self.parent_parser orelse self;
+    }
+
+    fn lookupFootnoteDef(self: *const InlineParser, label: []const u8) ?u32 {
+        if (self.tree.footnote_defs.get(label)) |def_node| return def_node;
+        if (self.parent_parser) |parent| return parent.tree.footnote_defs.get(label);
+        return null;
+    }
+
+    fn lookupLinkRef(self: *const InlineParser, norm_label: []const u8) ?blocks.LinkRef {
+        if (self.tree.link_refs.get(norm_label)) |ref| return ref;
+        if (self.parent_parser) |parent| return parent.tree.link_refs.get(norm_label);
+        return null;
     }
 
     /// Walks the block tree and streams all block, inline span, and text events to `handler`.
@@ -305,6 +353,29 @@ pub const InlineParser = struct {
     }
 
     fn emitReferencedFootnotes(self: *InlineParser, handler: anytype) anyerror!void {
+        if (self.ref_footnotes.items.len == 0) return;
+
+        // Pre-scan referenced footnote definitions to discover transitive/self references and finalize
+        // every footnote's `ref_count` before emitting any `.footnote_def` header event.
+        const saved_inline_counter = self.inline_fn_counter;
+        self.footnote_phase = .prepass;
+        defer self.footnote_phase = .body;
+        {
+            var null_handler = NullHandler{};
+            var pi: usize = 0;
+            while (pi < self.ref_footnotes.items.len) : (pi += 1) {
+                const rf = self.ref_footnotes.items[pi];
+                if (rf.node_idx != none) {
+                    try self.emitChildren(rf.node_idx, &null_handler);
+                } else {
+                    try self.parseAndEmitSingleSlice(rf.inline_content, rf.inline_content_start, &null_handler);
+                }
+            }
+        }
+
+        // Emit all referenced footnotes in reference order using finalized `ref_count` values.
+        self.footnote_phase = .emit_defs;
+        self.inline_fn_counter = saved_inline_counter;
         var fi: usize = 0;
         while (fi < self.ref_footnotes.items.len) : (fi += 1) {
             const rf = self.ref_footnotes.items[fi];
@@ -319,7 +390,8 @@ pub const InlineParser = struct {
                 try self.emitChildren(rf.node_idx, handler);
             } else {
                 try handler.enterBlock(.paragraph, span);
-                try self.parseAndEmitSingleSlice(rf.inline_content, span.start, handler);
+                // Pass `inline_content_start` (after `^[`) rather than `span.start` so inner spans align with `self.src`.
+                try self.parseAndEmitSingleSlice(rf.inline_content, rf.inline_content_start, handler);
                 try handler.leaveBlock(.paragraph, span);
             }
             try handler.leaveBlock(blk, span);
@@ -330,6 +402,19 @@ pub const InlineParser = struct {
         const n = self.tree.nodes.items[idx];
         const lines = self.tree.nodeLines(idx);
         if (lines.len == 0) return;
+
+        // Cap recursive tcolorbox parsing depth to avoid O(n^2) re-parsing and stack exhaustion on nested boxes.
+        const max_tcolorbox_depth: u32 = @min(self.options.max_depth, 16);
+        if (self.tcolorbox_depth >= max_tcolorbox_depth) {
+            const raw_blk: ev.Block = .{ .raw_latex = .{
+                .kind = n.raw_latex_kind,
+                .env_name = n.raw_latex_env,
+            } };
+            try handler.enterBlock(raw_blk, n.source);
+            try self.emitVerbatimLines(idx, .code, true, handler);
+            try handler.leaveBlock(raw_blk, n.source);
+            return;
+        }
 
         const first_line = self.src[lines[0].start..lines[0].end];
         const hdr = ext_latex.parseTcolorboxHeader(first_line);
@@ -360,32 +445,72 @@ pub const InlineParser = struct {
             try handler.leaveBlock(.callout_title, t_span);
         }
 
-        // Assemble inner Markdown body (converting \tcblower to thematic break `---`).
+        // Assemble inner Markdown body (converting \tcblower to thematic break `---`) while
+        // recording body->src segments so sub-parser spans remap accurately to `self.src`.
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(self.gpa);
+        var segs: std.ArrayList(SpanSegment) = .empty;
+        defer segs.deinit(self.gpa);
+
         if (hdr.rest.len > 0) {
-            try body.appendSlice(self.gpa, hdr.rest);
-            try body.append(self.gpa, '\n');
+            // Handle single-line `\begin{tcolorbox}hello\end{tcolorbox}` by stripping the closing tag from `hdr.rest`.
+            var rest = hdr.rest;
+            if (lines.len == 1) {
+                if (std.mem.indexOf(u8, rest, "\\end{tcolorbox}")) |end_pos| {
+                    rest = std.mem.trimEnd(u8, rest[0..end_pos], " \t\r");
+                }
+            }
+            if (rest.len > 0) {
+                const src_off: u32 = @intCast(@intFromPtr(rest.ptr) - @intFromPtr(self.src.ptr));
+                const bstart: u32 = @intCast(body.items.len);
+                try body.appendSlice(self.gpa, rest);
+                try body.append(self.gpa, '\n');
+                const sp = remapSpan(self.span_segments, .{ .start = src_off, .end = src_off + @as(u32, @intCast(rest.len)) });
+                try segs.append(self.gpa, .{
+                    .body_start = bstart,
+                    .body_end = @intCast(body.items.len),
+                    .src_start = sp.start,
+                    .src_end = sp.end,
+                });
+            }
         }
         if (lines.len > 2) {
             for (lines[1 .. lines.len - 1]) |ls| {
                 const l = self.src[ls.start..ls.end];
                 const trimmed = std.mem.trim(u8, l, " \t\r");
+                const bstart: u32 = @intCast(body.items.len);
                 if (std.mem.startsWith(u8, trimmed, "\\tcblower")) {
                     try body.appendSlice(self.gpa, "\n---\n\n");
                 } else {
                     try body.appendSlice(self.gpa, l);
                     try body.append(self.gpa, '\n');
                 }
+                const sp = remapSpan(self.span_segments, .{ .start = ls.start, .end = ls.end });
+                try segs.append(self.gpa, .{
+                    .body_start = bstart,
+                    .body_end = @intCast(body.items.len),
+                    .src_start = sp.start,
+                    .src_end = sp.end,
+                });
             }
         }
         if (lines.len >= 2) {
-            const last = self.src[lines[lines.len - 1].start..lines[lines.len - 1].end];
+            const last_ls = lines[lines.len - 1];
+            const last = self.src[last_ls.start..last_ls.end];
             if (std.mem.indexOf(u8, last, "\\end{tcolorbox}")) |end_pos| {
                 const before = std.mem.trim(u8, last[0..end_pos], " \t\r");
                 if (before.len > 0) {
+                    const src_off: u32 = @intCast(@intFromPtr(before.ptr) - @intFromPtr(self.src.ptr));
+                    const bstart: u32 = @intCast(body.items.len);
                     try body.appendSlice(self.gpa, before);
                     try body.append(self.gpa, '\n');
+                    const sp = remapSpan(self.span_segments, .{ .start = src_off, .end = src_off + @as(u32, @intCast(before.len)) });
+                    try segs.append(self.gpa, .{
+                        .body_start = bstart,
+                        .body_end = @intCast(body.items.len),
+                        .src_start = sp.start,
+                        .src_end = sp.end,
+                    });
                 }
             }
         }
@@ -393,12 +518,19 @@ pub const InlineParser = struct {
         if (body.items.len > 0) {
             var sub_opts = self.options;
             sub_opts.extensions.front_matter = false;
+            // Suppress diagnostics against the temporary `body` buffer (its offsets/lines do not match `self.src`).
+            sub_opts.diagnostics = null;
             var sub_tree = try blocks.parseBlocks(self.gpa, body.items, sub_opts);
             defer sub_tree.deinit();
             var sub_inl = InlineParser.init(self.gpa, body.items, &sub_tree, sub_opts);
             defer sub_inl.deinit();
             sub_inl.is_subdoc = true;
-            try sub_inl.emitDocument(handler);
+            sub_inl.parent_parser = self.rootParser();
+            sub_inl.tcolorbox_depth = self.tcolorbox_depth + 1;
+            sub_inl.span_segments = segs.items;
+            // Reuse a single flat `RemapSpanHandler` type across nested tcolorboxes to prevent recursive comptime instantiation.
+            var remap_handler = makeRemapSpanHandler(handler, segs.items);
+            try sub_inl.emitDocument(&remap_handler);
         }
 
         try handler.leaveBlock(blk, n.source);
@@ -519,13 +651,16 @@ pub const InlineParser = struct {
         }
         if (self.backtick_dirty) {
             self.backtick_failed = @splat(0);
-            self.backtick_long_failed = 0;
+            if (self.backtick_long_failed.count() > 0) self.backtick_long_failed.clearRetainingCapacity();
             self.backtick_dirty = false;
         }
         self.html_failed = @splat(0);
         self.math_failed_single = 0;
         self.math_failed_double = 0;
         self.wikilink_failed = 0;
+        self.unclosed_inline_fn_built = false;
+        self.unclosed_inline_fn_cursor = 0;
+        self.unclosed_inline_fn_brackets.clearRetainingCapacity();
         self.saw_standalone_anchor = false;
     }
 
@@ -555,7 +690,8 @@ pub const InlineParser = struct {
             return;
         }
         self.resetBlockState();
-        try self.line_map.append(self.gpa, .{ .buf_start = 0, .src_start = src_start });
+        const src_end = @min(src_start +| @as(u32, @intCast(raw.len)), @as(u32, @intCast(self.src.len)));
+        try self.line_map.append(self.gpa, .{ .buf_start = 0, .src_start = src_start, .src_end = src_end });
         try lex.appendReplaceNul(self.gpa, &self.buf, raw);
         try self.parseCurrentBuffer(handler);
     }
@@ -577,6 +713,7 @@ pub const InlineParser = struct {
             try self.line_map.append(self.gpa, .{
                 .buf_start = @intCast(self.buf.items.len),
                 .src_start = ls.start,
+                .src_end = ls.end,
             });
             // Leading spaces on lines of paragraphs/setext headings were already stripped in blocks.zig.
             try lex.appendReplaceNul(self.gpa, &self.buf, raw);
@@ -716,8 +853,9 @@ pub const InlineParser = struct {
                         }
                         if (uni.isAsciiPunct(next)) {
                             try self.flushText(text, text_start, pos);
+                            // Tag escaped punctuation as `.escaped_text` so GFM autolinks do not coalesce across escapes.
                             _ = try self.appendItem(.{
-                                .kind = .text,
+                                .kind = .escaped_text,
                                 .text = text[pos + 1 .. pos + 2],
                                 .src_span = self.mapSpan(pos, pos + 2),
                             });
@@ -795,7 +933,7 @@ pub const InlineParser = struct {
                         // Do not swallow `![` as an image opener when `[^label]` is a defined footnote!
                         if (self.options.extensions.footnotes and pos + 2 < text.len and text[pos + 2] == '^') {
                             if (ext_fn.matchRef(text, pos + 1)) |fref| {
-                                if (self.tree.footnote_defs.get(fref.label) != null) {
+                                if (self.lookupFootnoteDef(fref.label) != null) {
                                     pos += 1;
                                     continue;
                                 }
@@ -833,10 +971,10 @@ pub const InlineParser = struct {
                     // Opt-in: Footnote references `[^label]`
                     if (self.options.extensions.footnotes and pos + 1 < text.len and text[pos + 1] == '^') {
                         if (ext_fn.matchRef(text, pos)) |fref| {
-                            if (self.tree.footnote_defs.get(fref.label)) |def_node| {
+                            if (self.lookupFootnoteDef(fref.label)) |def_node| {
                                 try self.flushText(text, text_start, pos);
                                 const sp = self.mapSpan(pos, pos + fref.consumed);
-                                const ref_info = try self.registerFootnoteRef(fref.label, def_node);
+                                const ref_info = try self.rootParser().registerFootnoteRef(fref.label, def_node);
                                 const fn_ev: ev.Span = .{ .footnote_ref = .{
                                     .label = ref_info.label,
                                     .index = ref_info.index,
@@ -848,7 +986,17 @@ pub const InlineParser = struct {
                                 text_start = pos;
                                 continue;
                             } else if (self.options.diagnostics) |d| {
-                                d.add(self.src, .reference, self.mapSpan(pos, pos + fref.consumed), "Undefined footnote reference '[^{s}]'", .{fref.label});
+                                // Skip warning during footnote prepass or when `[^label]` is actually a link or bracketed anchor (`(`, `[`, `{#id}`).
+                                const after = pos + fref.consumed;
+                                var is_other_construct = after < text.len and (text[after] == '(' or text[after] == '[' or
+                                    (self.options.extensions.anchor_attributes and text[after] == '{' and ext_anchors.matchInline(text, after) != null));
+                                if (!is_other_construct and (self.tree.link_refs.count() > 0 or (self.parent_parser != null and self.parent_parser.?.tree.link_refs.count() > 0))) {
+                                    try uni.normalizeLabel(self.gpa, &self.label_buf, text[pos + 1 .. after - 1]);
+                                    if (self.lookupLinkRef(self.label_buf.items) != null) is_other_construct = true;
+                                }
+                                if (!is_other_construct and self.footnote_phase != .prepass) {
+                                    d.add(self.src, .reference, self.mapSpan(pos, after), "Undefined footnote reference '[^{s}]'", .{fref.label});
+                                }
                             }
                         }
                     }
@@ -865,22 +1013,16 @@ pub const InlineParser = struct {
                 '^' => {
                     // Opt-in: Pandoc inline footnotes `^[text]`
                     if (self.options.extensions.footnotes and pos + 1 < text.len and text[pos + 1] == '[') {
-                        if (ext_fn.matchInlineNote(text, pos)) |inote| {
+                        if (try self.matchInlineFootnoteCached(text, pos)) |inote| {
                             try self.flushText(text, text_start, pos);
                             const sp = self.mapSpan(pos, pos + inote.consumed);
-                            self.inline_fn_counter += 1;
-                            const label = try std.fmt.allocPrint(self.fn_arena.allocator(), "inline-{d}", .{self.inline_fn_counter});
-                            const content_copy = try self.fn_arena.allocator().dupe(u8, inote.content);
-                            try self.ref_footnotes.append(self.gpa, .{
-                                .label = label,
-                                .node_idx = none,
-                                .inline_content = content_copy,
-                                .inline_span = sp,
-                                .ref_count = 1,
-                            });
+                            const content_start = self.mapSpan(pos + 2, pos + 2).start;
+                            const reg_span = if (self.span_segments.len > 0) remapSpan(self.span_segments, sp) else sp;
+                            const reg_content_start = if (self.span_segments.len > 0) remapOffset(self.span_segments, content_start) else content_start;
+                            const ref_info = try self.rootParser().registerInlineFootnote(inote.content, reg_span, reg_content_start);
                             const fn_ev: ev.Span = .{ .footnote_ref = .{
-                                .label = label,
-                                .index = @intCast(self.ref_footnotes.items.len),
+                                .label = ref_info.label,
+                                .index = ref_info.index,
                                 .ref_num = 1,
                             } };
                             _ = try self.appendItem(.{ .kind = .open_span, .span_ev = fn_ev, .src_span = sp });
@@ -906,6 +1048,10 @@ pub const InlineParser = struct {
                             text_start = pos;
                             continue;
                         }
+                        // Skip the entire consecutive `$` run on failure so `$$$x$$` or `$$x$` does not
+                        // step by 1 and misparse from the middle of the delimiter run.
+                        while (pos < text.len and text[pos] == '$') pos += 1;
+                        continue;
                     }
                     pos += 1;
                 },
@@ -1094,7 +1240,7 @@ pub const InlineParser = struct {
             }
             switch (it.kind) {
                 .skip => {},
-                .text, .open_bracket => {
+                .text, .escaped_text, .open_bracket => {
                     if (it.text.len > 0) try handler.text(.normal, it.text, it.src_span);
                 },
                 .delim => {
@@ -1113,11 +1259,12 @@ pub const InlineParser = struct {
                 .soft_break => try handler.text(.soft_break, "\n", it.src_span),
                 .hard_break => try handler.text(.hard_break, "\n", it.src_span),
                 .open_span => {
-                    if (it.span_ev == .link) link_depth += 1;
+                    // Track both `.link` and `.wikilink` so GFM autolinks never nest inside `<a>` tags.
+                    if (it.span_ev == .link or it.span_ev == .wikilink) link_depth += 1;
                     try handler.enterSpan(it.span_ev, it.src_span);
                 },
                 .close_span => {
-                    if (it.span_ev == .link and link_depth > 0) link_depth -= 1;
+                    if ((it.span_ev == .link or it.span_ev == .wikilink) and link_depth > 0) link_depth -= 1;
                     try handler.leaveSpan(it.span_ev, it.src_span);
                 },
                 .anchor => {
@@ -1137,16 +1284,98 @@ pub const InlineParser = struct {
             const key = try self.fn_arena.allocator().dupe(u8, label);
             gop.key_ptr.* = key;
             gop.value_ptr.* = idx;
+            const emitted: u32 = if (self.footnote_phase == .prepass) 0 else 1;
             try self.ref_footnotes.append(self.gpa, .{
                 .label = key,
                 .node_idx = def_node,
                 .ref_count = 1,
+                .emitted_count = emitted,
             });
             return .{ .label = key, .index = idx + 1, .ref_num = 1 };
         }
         const rf = &self.ref_footnotes.items[gop.value_ptr.*];
-        rf.ref_count += 1;
-        return .{ .label = rf.label, .index = gop.value_ptr.* + 1, .ref_num = rf.ref_count };
+        switch (self.footnote_phase) {
+            .body => {
+                rf.ref_count += 1;
+                rf.emitted_count += 1;
+            },
+            .prepass => {
+                rf.ref_count += 1;
+            },
+            .emit_defs => {
+                // `ref_count` was already finalized during prepass; only advance `emitted_count` for unique `ref_num`s.
+                rf.emitted_count += 1;
+            },
+        }
+        return .{ .label = rf.label, .index = gop.value_ptr.* + 1, .ref_num = rf.emitted_count };
+    }
+
+    fn registerInlineFootnote(
+        self: *InlineParser,
+        content: []const u8,
+        span: ev.SourceSpan,
+        content_start: u32,
+    ) !struct { label: []const u8, index: u32 } {
+        self.inline_fn_counter += 1;
+        var key_buf: [32]u8 = undefined;
+        const key_tmp = std.fmt.bufPrint(&key_buf, "inline-{d}", .{self.inline_fn_counter}) catch unreachable;
+        if (self.footnote_phase == .emit_defs) {
+            if (self.ref_footnote_map.get(key_tmp)) |existing_idx| {
+                const rf = self.ref_footnotes.items[existing_idx];
+                return .{ .label = rf.label, .index = existing_idx + 1 };
+            }
+        }
+        const label = try self.fn_arena.allocator().dupe(u8, key_tmp);
+        const content_copy = try self.fn_arena.allocator().dupe(u8, content);
+        const idx: u32 = @intCast(self.ref_footnotes.items.len);
+        try self.ref_footnote_map.put(self.gpa, label, idx);
+        try self.ref_footnotes.append(self.gpa, .{
+            .label = label,
+            .node_idx = none,
+            .inline_content = content_copy,
+            .inline_span = span,
+            .inline_content_start = content_start,
+            .ref_count = 1,
+            .emitted_count = if (self.footnote_phase == .prepass) 0 else 1,
+        });
+        return .{ .label = label, .index = idx + 1 };
+    }
+
+    /// O(n) wrapper around `ext_fn.matchInlineNote`: on the first unclosed `^[` in a block,
+    /// precomputes all unclosed `[` offsets in a single linear pass so repeated `^[` cannot degrade to O(n^2).
+    fn matchInlineFootnoteCached(self: *InlineParser, text: []const u8, pos: usize) !?ext_fn.InlineNoteMatch {
+        if (self.unclosed_inline_fn_built) {
+            const bracket_pos = pos + 1;
+            const list = self.unclosed_inline_fn_brackets.items;
+            while (self.unclosed_inline_fn_cursor < list.len and list[self.unclosed_inline_fn_cursor] < bracket_pos) {
+                self.unclosed_inline_fn_cursor += 1;
+            }
+            if (self.unclosed_inline_fn_cursor < list.len and list[self.unclosed_inline_fn_cursor] == bracket_pos) {
+                return null;
+            }
+            return ext_fn.matchInlineNote(text, pos);
+        }
+        if (ext_fn.matchInlineNote(text, pos)) |inote| return inote;
+        // Build sorted list of unclosed `[` indices from `pos + 1` to EOF in one pass.
+        self.unclosed_inline_fn_brackets.clearRetainingCapacity();
+        var i = pos + 1;
+        while (i < text.len) : (i += 1) {
+            switch (text[i]) {
+                '\\' => {
+                    if (i + 1 < text.len) i += 1;
+                },
+                '[' => try self.unclosed_inline_fn_brackets.append(self.gpa, i),
+                ']' => {
+                    if (self.unclosed_inline_fn_brackets.items.len > 0) {
+                        self.unclosed_inline_fn_brackets.items.len -= 1;
+                    }
+                },
+                else => {},
+            }
+        }
+        self.unclosed_inline_fn_cursor = 0;
+        self.unclosed_inline_fn_built = true;
+        return null;
     }
 
     fn flushText(self: *InlineParser, text: []const u8, start: usize, end: usize) !void {
@@ -1206,23 +1435,28 @@ pub const InlineParser = struct {
         return idx;
     }
 
-    fn mapSpan(self: *const InlineParser, bstart: usize, bend: usize) ev.SourceSpan {
+    fn mapOffset(self: *const InlineParser, bpos: usize) u32 {
         const lm = self.line_map.items;
-        if (lm.len == 0) return .{};
-        if (lm.len == 1) {
-            const s = lm[0].src_start + @as(u32, @intCast(bstart));
-            return .{ .start = s, .end = s + @as(u32, @intCast(bend - bstart)) };
-        }
-        // Find last line_map entry with buf_start <= bstart.
+        if (lm.len == 0) return 0;
         var lo: usize = 0;
-        var hi: usize = lm.len;
-        while (lo + 1 < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if (lm[mid].buf_start <= bstart) lo = mid else hi = mid;
+        if (lm.len > 1) {
+            var hi: usize = lm.len;
+            while (lo + 1 < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (lm[mid].buf_start <= bpos) lo = mid else hi = mid;
+            }
         }
-        const s = lm[lo].src_start + @as(u32, @intCast(bstart - lm[lo].buf_start));
-        const e = s + @as(u32, @intCast(bend - bstart));
-        return .{ .start = s, .end = e };
+        // Clamp to the line's source end so NUL -> U+FFFD expansion cannot overshoot `self.src.len`.
+        const raw = lm[lo].src_start +| @as(u32, @intCast(bpos - lm[lo].buf_start));
+        return @min(raw, lm[lo].src_end);
+    }
+
+    fn mapSpan(self: *const InlineParser, bstart: usize, bend: usize) ev.SourceSpan {
+        if (self.line_map.items.len == 0) return .{};
+        // Map both endpoints through `line_map` so multi-line constructs reflect stripped prefixes and never overshoot `src.len`.
+        const s = self.mapOffset(bstart);
+        const e = self.mapOffset(bend);
+        return .{ .start = s, .end = @max(s, e) };
     }
 
     // -----------------------------------------------------------------------
@@ -1234,11 +1468,11 @@ pub const InlineParser = struct {
         while (i < text.len and text[i] == '`') i += 1;
         const tick_len = i - start;
 
-        // O(n) guard: if we already searched past `i` for this length and found none, bail immediately.
+        // O(n) guard: if we already searched past `i` for this exact length and found none, bail immediately.
         const already_failed = if (tick_len < self.backtick_failed.len)
             self.backtick_failed[tick_len] > i
         else
-            self.backtick_long_failed > i;
+            (self.backtick_long_failed.get(tick_len) orelse 0) > i;
 
         if (!already_failed) {
             var j = i;
@@ -1264,7 +1498,7 @@ pub const InlineParser = struct {
             if (tick_len < self.backtick_failed.len) {
                 self.backtick_failed[tick_len] = text.len;
             } else {
-                self.backtick_long_failed = text.len;
+                try self.backtick_long_failed.put(self.gpa, tick_len, text.len);
             }
             self.backtick_dirty = true;
         }
@@ -1313,7 +1547,10 @@ pub const InlineParser = struct {
         else if (c1 == '!') blk: {
             if (pos + 3 < text.len and text[pos + 2] == '-' and text[pos + 3] == '-') break :blk 2;
             if (std.mem.startsWith(u8, text[pos + 2 ..], "[CDATA[")) break :blk 5;
-            break :blk 4;
+            // Only cache declaration failures when `<!` is actually followed by an ASCII letter;
+            // otherwise invalid sequences like `<!1` poison `html_failed[4]` for later `<!DOCTYPE ...>`.
+            if (std.ascii.isAlphabetic(text[pos + 2])) break :blk 4;
+            return null;
         } else return null;
 
         if (self.html_failed[bucket] > pos) return null;
@@ -1372,15 +1609,32 @@ pub const InlineParser = struct {
         return i;
     }
 
+    fn unlinkDelim(self: *InlineParser, idx: u32) void {
+        const p = self.delims.items[idx].prev;
+        const n = self.delims.items[idx].next;
+        if (p != none) self.delims.items[p].next = n;
+        if (n != none) self.delims.items[n].prev = p;
+    }
+
     fn processEmphasis(self: *InlineParser, stack_bottom: usize) !void {
+        const len = self.delims.items.len;
+        if (stack_bottom >= len) return;
+
+        // Link the unprocessed slice `[stack_bottom .. len)` into an intrusive doubly-linked list
+        // so matched/intervening delimiters unlink in O(1) instead of rescanning inactive slots (O(n^2)).
+        for (stack_bottom..len) |i| {
+            self.delims.items[i].prev = if (i > stack_bottom) @intCast(i - 1) else none;
+            self.delims.items[i].next = if (i + 1 < len) @intCast(i + 1) else none;
+        }
+
         // opener_bottom[char_idx (0='*', 1='_', 2='~')][closer_len % 3][closer_can_open ? 1 : 0]
         var opener_bottom: [3][3][2]usize = @splat(@splat(@splat(stack_bottom)));
 
-        var closer_i = stack_bottom;
-        while (closer_i < self.delims.items.len) {
-            const closer = &self.delims.items[closer_i];
-            if (!closer.active or !closer.can_close or closer.count == 0) {
-                closer_i += 1;
+        var closer_i: u32 = @intCast(stack_bottom);
+        while (closer_i != none) {
+            const closer = self.delims.items[closer_i];
+            if (!closer.can_close or closer.count == 0) {
+                closer_i = closer.next;
                 continue;
             }
 
@@ -1393,13 +1647,12 @@ pub const InlineParser = struct {
             const c_open_idx: usize = if (closer.can_open) 1 else 0;
             const bottom = opener_bottom[char_idx][mod3][c_open_idx];
 
-            // Search backward for matching opener.
-            var found_opener: ?usize = null;
-            var j = closer_i;
-            while (j > bottom) {
-                j -= 1;
+            // Search backward along active links only.
+            var found_opener: u32 = none;
+            var j = closer.prev;
+            while (j != none and j >= bottom) : (j = self.delims.items[j].prev) {
                 const op = self.delims.items[j];
-                if (!op.active or !op.can_open or op.count == 0 or op.char != closer.char) continue;
+                if (!op.can_open or op.count == 0 or op.char != closer.char) continue;
                 if (closer.char == '~') {
                     // GFM strikethrough: exact length match (1 or 2).
                     if (op.orig_len != closer.orig_len) continue;
@@ -1417,7 +1670,8 @@ pub const InlineParser = struct {
                 break;
             }
 
-            if (found_opener) |op_i| {
+            if (found_opener != none) {
+                const op_i = found_opener;
                 const use_delims: u32 = if (self.delims.items[closer_i].char == '~')
                     self.delims.items[closer_i].count
                 else if (self.delims.items[op_i].count >= 2 and self.delims.items[closer_i].count >= 2)
@@ -1445,20 +1699,24 @@ pub const InlineParser = struct {
                 _ = try self.insertAfter(op_item, .{ .kind = .open_span, .span_ev = span_ev, .src_span = sp });
                 _ = try self.insertBefore(cl_item, .{ .kind = .close_span, .span_ev = span_ev, .src_span = sp });
 
-                // Deactivate all delimiters strictly between opener and closer.
-                for (op_i + 1..closer_i) |mid| self.delims.items[mid].active = false;
-                if (self.delims.items[op_i].count == 0) self.delims.items[op_i].active = false;
+                // Unlink all delimiters strictly between opener and closer in O(1).
+                self.delims.items[op_i].next = closer_i;
+                self.delims.items[closer_i].prev = op_i;
+
+                if (self.delims.items[op_i].count == 0) self.unlinkDelim(op_i);
+                const next_closer = self.delims.items[closer_i].next;
                 if (self.delims.items[closer_i].count == 0) {
-                    self.delims.items[closer_i].active = false;
-                    closer_i += 1;
+                    self.unlinkDelim(closer_i);
+                    closer_i = next_closer;
                 }
             } else {
                 // No opener found: update lower bound so future identical closers stop here!
                 opener_bottom[char_idx][mod3][c_open_idx] = closer_i;
+                const next_closer = self.delims.items[closer_i].next;
                 if (!self.delims.items[closer_i].can_open) {
-                    self.delims.items[closer_i].active = false;
+                    self.unlinkDelim(closer_i);
                 }
-                closer_i += 1;
+                closer_i = next_closer;
             }
         }
 
@@ -1540,7 +1798,7 @@ pub const InlineParser = struct {
                 if (ref_label_raw) |raw_lbl| {
                     if (isValidLabelInner(raw_lbl)) {
                         try uni.normalizeLabel(self.gpa, &self.label_buf, raw_lbl);
-                        if (self.tree.link_refs.get(self.label_buf.items)) |ref| {
+                        if (self.lookupLinkRef(self.label_buf.items)) |ref| {
                             href = ref.href;
                             title = ref.title;
                             after_pos = ref_end;
@@ -1605,9 +1863,16 @@ pub const InlineParser = struct {
         });
 
         // CommonMark §6.3: links may not contain other links (images may).
+        // Iterate in reverse and stop at the first already-inactive link opener to keep deactivation O(n) total.
         if (!br.is_image) {
-            for (self.brackets.items) |*lower| {
-                if (!lower.is_image) lower.active = false;
+            var bi = self.brackets.items.len;
+            while (bi > 0) {
+                bi -= 1;
+                const lower = &self.brackets.items[bi];
+                if (!lower.is_image) {
+                    if (!lower.active) break;
+                    lower.active = false;
+                }
             }
         }
 
@@ -1723,4 +1988,77 @@ fn isValidLabelInner(inner: []const u8) bool {
         i += 1;
     }
     return has_nonspace;
+}
+
+const NullHandler = struct {
+    pub fn enterBlock(_: *NullHandler, _: ev.Block, _: ev.SourceSpan) !void {}
+    pub fn leaveBlock(_: *NullHandler, _: ev.Block, _: ev.SourceSpan) !void {}
+    pub fn enterSpan(_: *NullHandler, _: ev.Span, _: ev.SourceSpan) !void {}
+    pub fn leaveSpan(_: *NullHandler, _: ev.Span, _: ev.SourceSpan) !void {}
+    pub fn text(_: *NullHandler, _: ev.TextKind, _: []const u8, _: ev.SourceSpan) !void {}
+};
+
+fn remapOffset(segments: []const SpanSegment, off: u32) u32 {
+    if (segments.len == 0) return off;
+    var lo: usize = 0;
+    var hi: usize = segments.len;
+    while (lo + 1 < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (segments[mid].body_start <= off) lo = mid else hi = mid;
+    }
+    const seg = segments[lo];
+    if (off <= seg.body_start) return seg.src_start;
+    const raw = seg.src_start +| (off - seg.body_start);
+    return @min(raw, seg.src_end);
+}
+
+fn remapSpan(segments: []const SpanSegment, sp: ev.SourceSpan) ev.SourceSpan {
+    const s = remapOffset(segments, sp.start);
+    const e = remapOffset(segments, sp.end);
+    return .{ .start = s, .end = @max(s, e) };
+}
+
+fn RemapSpanHandler(comptime Inner: type) type {
+    return struct {
+        pub const is_remap_span_handler = true;
+        inner: Inner,
+        segments: []const SpanSegment,
+
+        pub fn enterBlock(self: *@This(), blk: ev.Block, span: ev.SourceSpan) !void {
+            try self.inner.enterBlock(blk, remapSpan(self.segments, span));
+        }
+        pub fn leaveBlock(self: *@This(), blk: ev.Block, span: ev.SourceSpan) !void {
+            try self.inner.leaveBlock(blk, remapSpan(self.segments, span));
+        }
+        pub fn enterSpan(self: *@This(), sp: ev.Span, span: ev.SourceSpan) !void {
+            try self.inner.enterSpan(sp, remapSpan(self.segments, span));
+        }
+        pub fn leaveSpan(self: *@This(), sp: ev.Span, span: ev.SourceSpan) !void {
+            try self.inner.leaveSpan(sp, remapSpan(self.segments, span));
+        }
+        pub fn text(self: *@This(), kind: ev.TextKind, content: []const u8, span: ev.SourceSpan) !void {
+            try self.inner.text(kind, content, remapSpan(self.segments, span));
+        }
+    };
+}
+
+fn UnwrappedRemapType(comptime H: type) type {
+    if (@typeInfo(H) == .pointer) {
+        const Child = @typeInfo(H).pointer.child;
+        if (@typeInfo(Child) == .@"struct" and @hasDecl(Child, "is_remap_span_handler")) {
+            return Child;
+        }
+    }
+    return RemapSpanHandler(H);
+}
+
+fn makeRemapSpanHandler(handler: anytype, segments: []const SpanSegment) UnwrappedRemapType(@TypeOf(handler)) {
+    const H = @TypeOf(handler);
+    if (@typeInfo(H) == .pointer) {
+        const Child = @typeInfo(H).pointer.child;
+        if (@typeInfo(Child) == .@"struct" and @hasDecl(Child, "is_remap_span_handler")) {
+            return .{ .inner = handler.inner, .segments = segments };
+        }
+    }
+    return .{ .inner = handler, .segments = segments };
 }

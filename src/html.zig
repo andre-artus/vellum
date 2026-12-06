@@ -302,7 +302,8 @@ pub const Renderer = struct {
                     var rb: [16]u8 = undefined;
                     try self.write(std.fmt.bufPrint(&rb, "-{d}", .{fr.ref_num}) catch unreachable);
                 }
-                var ib: [32]u8 = undefined;
+                // Widen buffer so footnote indices >= 100 do not overflow the 32-byte format string.
+                var ib: [48]u8 = undefined;
                 const s = std.fmt.bufPrint(&ib, "\" data-footnote-ref>{d}</a></sup>", .{fr.index}) catch unreachable;
                 try self.write(s);
             },

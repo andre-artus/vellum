@@ -59,6 +59,8 @@ pub const BlockNode = struct {
     parent: u32 = none,
     first_child: u32 = none,
     last_child: u32 = none,
+    // Intrusive previous-sibling link so unlinkLastChild runs in O(1) instead of O(n).
+    prev_sibling: u32 = none,
     next_sibling: u32 = none,
     source: ev.SourceSpan = .{},
     start_line: u32 = 0,
@@ -92,9 +94,9 @@ pub const BlockNode = struct {
     // HTML block (1..7):
     html_type: u8 = 0,
 
-    // GFM Table:
+    // GFM Table (u32 avoids u16 overflow on wide tables >= 65536 columns):
     table_align_first: u32 = 0,
-    table_cols: u16 = 0,
+    table_cols: u32 = 0,
 
     // Opt-in extensions (`src/ext/`):
     callout_kind_name: []const u8 = "",
@@ -102,7 +104,8 @@ pub const BlockNode = struct {
     callout_foldable: u8 = 0,
     raw_latex_kind: ev.RawLatexKind = .other,
     raw_latex_env: []const u8 = "",
-    raw_latex_depth: u16 = 0,
+    // u32 avoids u16 overflow on deeply nested `\begin{env}` blocks.
+    raw_latex_depth: u32 = 0,
     footnote_label: []const u8 = "",
     footnote_saw_blank: bool = false,
     anchor_id: []const u8 = "",
@@ -258,6 +261,7 @@ pub fn parseBlocks(gpa: std.mem.Allocator, src: []const u8, options: ev.Options)
     defer p.label_buf.deinit(gpa);
     defer p.unesc_buf.deinit(gpa);
     defer p.tmp_aligns.deinit(gpa);
+    defer p.unclosed_latex_starts.deinit(gpa);
 
     // Pre-reserve flat arrays proportional to input size to avoid repeated reallocations.
     try p.tree.nodes.ensureTotalCapacity(gpa, @max(64, src.len / 48));
@@ -275,9 +279,19 @@ pub fn parseBlocks(gpa: std.mem.Allocator, src: []const u8, options: ev.Options)
     if (options.extensions.front_matter) {
         if (ext_fm.scan(src, options.diagnostics)) |fm| {
             p.tree.front_matter = fm;
-            for (src[0..fm.body_start]) |ch| if (ch == '\n') {
-                line_num += 1;
-            };
+            // Count LF, CRLF, and lone CR line breaks in front matter so body line numbers stay aligned.
+            var fi: usize = 0;
+            while (fi < fm.body_start) {
+                if (src[fi] == '\n') {
+                    line_num += 1;
+                    fi += 1;
+                } else if (src[fi] == '\r') {
+                    line_num += 1;
+                    fi += if (fi + 1 < fm.body_start and src[fi + 1] == '\n') 2 else 1;
+                } else {
+                    fi += 1;
+                }
+            }
             pos = fm.body_start;
         }
     }
@@ -332,6 +346,9 @@ const Parser = struct {
     label_buf: std.ArrayList(u8) = .empty,
     unesc_buf: std.ArrayList(u8) = .empty,
     tmp_aligns: std.ArrayList(ev.Align) = .empty,
+    // Lazily precomputed set of unclosed `\begin{env}` line starts (built once on first failure to keep parsing O(n)).
+    latex_unclosed_built: bool = false,
+    unclosed_latex_starts: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     fn node(self: *Parser, idx: u32) *BlockNode {
         return &self.tree.nodes.items[idx];
@@ -355,13 +372,15 @@ const Parser = struct {
         const idx: u32 = @intCast(self.tree.nodes.items.len);
         var c = child;
         c.parent = target;
+        const prev_last = self.node(target).last_child;
+        c.prev_sibling = prev_last;
         try self.tree.nodes.append(self.gpa, c);
         const p = self.node(target);
         if (p.first_child == none) {
             p.first_child = idx;
             p.last_child = idx;
         } else {
-            self.node(p.last_child).next_sibling = idx;
+            self.node(prev_last).next_sibling = idx;
             p.last_child = idx;
         }
         self.tip = idx;
@@ -370,18 +389,78 @@ const Parser = struct {
     }
 
     fn unlinkLastChild(self: *Parser, parent_idx: u32, child_idx: u32) void {
+        // Use O(1) prev_sibling link rather than walking from first_child (prevents O(n^2) on many link-ref paragraphs).
         const p = self.node(parent_idx);
-        if (p.first_child == child_idx) {
-            p.first_child = none;
-            p.last_child = none;
-        } else {
-            var cur = p.first_child;
-            while (cur != none and self.node(cur).next_sibling != child_idx) {
-                cur = self.node(cur).next_sibling;
+        const prev = self.node(child_idx).prev_sibling;
+        if (prev == none) {
+            if (p.first_child == child_idx) {
+                p.first_child = none;
+                p.last_child = none;
             }
-            if (cur != none) {
-                self.node(cur).next_sibling = none;
-                p.last_child = cur;
+        } else {
+            self.node(prev).next_sibling = none;
+            p.last_child = prev;
+        }
+    }
+
+    /// O(n) wrapper around `ext_latex.hasMatchingEnvEnd`: on the first unclosed environment in a
+    /// document, precomputes all remaining unclosed `\begin{env}` line offsets in one linear pass.
+    fn hasMatchingLatexEnv(self: *Parser, line_start: u32, env_name: []const u8) !bool {
+        if (self.latex_unclosed_built) {
+            return !self.unclosed_latex_starts.contains(line_start);
+        }
+        if (ext_latex.hasMatchingEnvEnd(self.src, line_start, env_name)) return true;
+        try self.buildUnclosedLatexStarts(line_start);
+        self.latex_unclosed_built = true;
+        return false;
+    }
+
+    fn buildUnclosedLatexStarts(self: *Parser, start_pos: usize) !void {
+        var stacks: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
+        defer {
+            var it = stacks.valueIterator();
+            while (it.next()) |list| list.deinit(self.gpa);
+            stacks.deinit(self.gpa);
+        }
+
+        var pos = start_pos;
+        while (pos < self.src.len) {
+            const lstart: u32 = @intCast(pos);
+            const nl = std.mem.indexOfAnyPos(u8, self.src, pos, "\n\r") orelse self.src.len;
+            const line = self.src[pos..nl];
+
+            if (std.mem.indexOfScalar(u8, line, '\\') != null) {
+                // Match `hasMatchingEnvEnd` line semantics: apply all `\begin{env}` on a line before `\end{env}`.
+                var bi: usize = 0;
+                while (std.mem.indexOfPos(u8, line, bi, "\\begin{")) |found| {
+                    if (ext_latex.matchEnvStart(line[found..])) |name| {
+                        const gop = try stacks.getOrPut(self.gpa, name);
+                        if (!gop.found_existing) gop.value_ptr.* = .empty;
+                        try gop.value_ptr.append(self.gpa, lstart);
+                        bi = found + 7 + name.len + 1;
+                    } else {
+                        bi = found + 7;
+                    }
+                }
+                var ei: usize = 0;
+                while (std.mem.indexOfPos(u8, line, ei, "\\end{")) |found| {
+                    const close = std.mem.indexOfScalarPos(u8, line, found + 5, '}') orelse break;
+                    const name = line[found + 5 .. close];
+                    if (stacks.getPtr(name)) |list| {
+                        if (list.items.len > 0) list.items.len -= 1;
+                    }
+                    ei = close + 1;
+                }
+            }
+
+            if (nl >= self.src.len) break;
+            pos = if (self.src[nl] == '\r' and nl + 1 < self.src.len and self.src[nl + 1] == '\n') nl + 2 else nl + 1;
+        }
+
+        var it = stacks.valueIterator();
+        while (it.next()) |list| {
+            for (list.items) |off| {
+                try self.unclosed_latex_starts.put(self.gpa, off, {});
             }
         }
     }
@@ -554,13 +633,20 @@ const Parser = struct {
                     if (cur.indent <= 3) {
                         const rest = cur.line[cur.first_nonspace..];
                         const ch = rest[0];
+                        // Allow opt-in block extensions (footnote defs, display math, raw LaTeX) to interrupt tables too.
+                        const ext_interrupts =
+                            (self.options.extensions.anchor_attributes and ch == '{' and ext_anchors.matchStandaloneLine(rest) != null) or
+                            (self.options.extensions.footnotes and ch == '[' and child.parent == 0 and ext_fn.matchDefStart(rest) != null) or
+                            (self.options.extensions.math and ch == '$' and ext_math.isOpeningDisplayLine(rest) and hasClosingDisplayMath(self.src, cur.line_end)) or
+                            (self.options.extensions.raw_latex and ch == '\\' and (ext_latex.isPageCommandLine(rest) or
+                            (if (ext_latex.matchEnvStart(rest)) |env_name| try self.hasMatchingLatexEnv(cur.line_start, env_name) else false)));
                         if (ch == '>' or
                             (ch == '#' and matchAtxHeading(rest) != null) or
                             ((ch == '`' or ch == '~') and matchOpeningFence(rest) != null) or
                             (ch == '<' and matchHtmlBlockStart(rest, false) != null) or
                             ((ch == '*' or ch == '-' or ch == '_') and matchThematicBreak(rest)) or
                             matchListMarker(cur, true) != null or
-                            (self.options.extensions.anchor_attributes and ch == '{' and ext_anchors.matchStandaloneLine(rest) != null))
+                            ext_interrupts)
                         {
                             all_matched = false;
                             break;
@@ -650,7 +736,7 @@ const Parser = struct {
                 // 0c. Opt-in: Pandoc raw LaTeX (`\begin{env}...\end{env}` or `\newpage`)
                 if (self.options.extensions.raw_latex and ch == '\\') {
                     if (ext_latex.matchEnvStart(rest)) |env_name| {
-                        if (ext_latex.hasMatchingEnvEnd(self.src, cur.line_start, env_name)) {
+                        if (try self.hasMatchingLatexEnv(cur.line_start, env_name)) {
                             if (!unmatched_closed) {
                                 try self.closeUnmatchedBlocks(last_matched_container, cur.line_start, line_num);
                                 unmatched_closed = true;
@@ -1007,13 +1093,14 @@ const Parser = struct {
                     .has_nl = cur.has_nl,
                 });
                 const delta = ext_latex.envLineDelta(rest, self.node(container).raw_latex_env);
-                const new_depth = self.node(container).raw_latex_depth + @as(u16, @intCast(delta.begins));
+                // Saturating u32 arithmetic avoids integer overflow on deeply nested environments.
+                const new_depth = self.node(container).raw_latex_depth +| @as(u32, @intCast(delta.begins));
                 if (delta.ends >= new_depth) {
                     self.node(container).raw_latex_depth = 0;
                     try self.finalize(container, cur.line_end, line_num);
                     self.tip = self.node(container).parent;
                 } else {
-                    self.node(container).raw_latex_depth = new_depth - @as(u16, @intCast(delta.ends));
+                    self.node(container).raw_latex_depth = new_depth -| @as(u32, @intCast(delta.ends));
                 }
                 self.updateBlankTracking(container, last_matched_container, false, line_num);
             },
@@ -1208,7 +1295,11 @@ const Parser = struct {
 
             if (drop_para) {
                 self.tree.nodes.items[idx].first_child = para_next;
-                if (para_next == none) self.tree.nodes.items[idx].last_child = none;
+                if (para_next == none) {
+                    self.tree.nodes.items[idx].last_child = none;
+                } else {
+                    self.tree.nodes.items[para_next].prev_sibling = none;
+                }
             }
 
             if (hdr.title_end > hdr.title_start) {
@@ -1226,13 +1317,18 @@ const Parser = struct {
                     .kind = .callout_title,
                     .open = false,
                     .parent = @intCast(idx),
+                    .prev_sibling = none,
                     .next_sibling = old_first,
                     .source = .{ .start = t_start, .end = t_end },
                     .line_first = title_line_idx,
                     .line_len = 1,
                 });
                 self.tree.nodes.items[idx].first_child = title_idx;
-                if (old_first == none) self.tree.nodes.items[idx].last_child = title_idx;
+                if (old_first == none) {
+                    self.tree.nodes.items[idx].last_child = title_idx;
+                } else {
+                    self.tree.nodes.items[old_first].prev_sibling = title_idx;
+                }
             }
         }
     }
@@ -1320,14 +1416,15 @@ const Parser = struct {
 fn hasClosingDisplayMath(src: []const u8, start: usize) bool {
     var pos = start;
     while (pos < src.len) {
-        const nl = std.mem.indexOfScalarPos(u8, src, pos, '\n') orelse src.len;
+        // Support LF, CRLF, and lone CR line endings consistently with parseBlocks.
+        const nl = std.mem.indexOfAnyPos(u8, src, pos, "\n\r") orelse src.len;
         var line = std.mem.trim(u8, src[pos..nl], " \t\r");
         while (line.len > 0 and line[0] == '>') line = std.mem.trimStart(u8, line[1..], " \t");
         if (line.len == 0) return false; // blank line terminates paragraph
         if (ext_math.isClosingDisplayLine(line)) return true;
         if (std.mem.indexOf(u8, line, "$$") != null) return false;
         if (nl >= src.len) break;
-        pos = nl + 1;
+        pos = if (src[nl] == '\r' and nl + 1 < src.len and src[nl + 1] == '\n') nl + 2 else nl + 1;
     }
     return false;
 }
@@ -1674,16 +1771,17 @@ pub const TableCellSlice = struct {
     end: usize,
 };
 
-fn trimTableRowOuter(row: []const u8) struct { slice: []const u8, offset: usize, has_pipe: bool } {
+fn trimTableRowOuter(row: []const u8) struct { slice: []const u8, offset: usize, has_pipe: bool, leading_pipe: bool, trailing_pipe: bool } {
     var start: usize = 0;
     var end = row.len;
     while (start < end and (row[start] == ' ' or row[start] == '\t')) start += 1;
     while (end > start and (row[end - 1] == ' ' or row[end - 1] == '\t')) end -= 1;
 
-    var has_pipe = false;
+    var leading_pipe = false;
+    var trailing_pipe = false;
     if (start < end and row[start] == '|') {
         start += 1;
-        has_pipe = true;
+        leading_pipe = true;
     }
     if (end > start and row[end - 1] == '|') {
         // Count preceding backslashes to see if trailing '|' is escaped.
@@ -1695,16 +1793,23 @@ fn trimTableRowOuter(row: []const u8) struct { slice: []const u8, offset: usize,
         }
         if ((bs % 2) == 0) {
             end -= 1;
-            has_pipe = true;
+            trailing_pipe = true;
         }
     }
-    return .{ .slice = row[start..end], .offset = start, .has_pipe = has_pipe };
+    return .{
+        .slice = row[start..end],
+        .offset = start,
+        .has_pipe = leading_pipe or trailing_pipe,
+        .leading_pipe = leading_pipe,
+        .trailing_pipe = trailing_pipe,
+    };
 }
 
 fn countTableCells(row: []const u8) struct { count: usize, has_pipe: bool } {
     const t = trimTableRowOuter(row);
     var has_pipe = t.has_pipe;
-    if (t.slice.len == 0) return .{ .count = if (has_pipe) 0 else 0, .has_pipe = has_pipe };
+    // `||` (both leading and trailing outer pipes) denotes 1 empty cell; a lone `|` has 0 cells.
+    if (t.slice.len == 0) return .{ .count = if (t.leading_pipe and t.trailing_pipe) 1 else 0, .has_pipe = has_pipe };
     var count: usize = 1;
     var i: usize = 0;
     while (i < t.slice.len) {
@@ -1726,7 +1831,13 @@ fn countTableCells(row: []const u8) struct { count: usize, has_pipe: bool } {
 pub fn splitTableRow(gpa: std.mem.Allocator, row: []const u8, out: *std.ArrayList(TableCellSlice)) !void {
     out.clearRetainingCapacity();
     const t = trimTableRowOuter(row);
-    if (t.slice.len == 0) return;
+    if (t.slice.len == 0) {
+        // Preserve the single empty cell for `||` rows so cell count matches `countTableCells`.
+        if (t.leading_pipe and t.trailing_pipe) {
+            try out.append(gpa, .{ .start = t.offset, .end = t.offset });
+        }
+        return;
+    }
 
     var cell_start: usize = 0;
     var i: usize = 0;

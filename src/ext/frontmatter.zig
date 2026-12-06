@@ -30,19 +30,20 @@ pub fn scan(src: []const u8, diag: ?*ev.Diagnostics) ?Result {
         return null;
 
     const fence = if (kind == .yaml) "---" else "+++";
-    const first_nl = std.mem.indexOfScalarPos(u8, src, start, '\n') orelse return null;
+    // Support LF, CRLF, and lone CR line endings consistently with blocks.zig.
+    const first_nl = std.mem.indexOfAnyPos(u8, src, start, "\n\r") orelse return null;
     const first_line = std.mem.trimEnd(u8, src[start..first_nl], " \t\r");
     if (!std.mem.eql(u8, first_line, fence)) return null;
 
-    const raw_start = first_nl + 1;
+    const raw_start = nextAfterLineBreak(src, first_nl);
     var pos = raw_start;
     while (pos < src.len) {
-        const nl = std.mem.indexOfScalarPos(u8, src, pos, '\n') orelse src.len;
+        const nl = std.mem.indexOfAnyPos(u8, src, pos, "\n\r") orelse src.len;
         const line = std.mem.trimEnd(u8, src[pos..nl], " \t\r");
         const is_close = std.mem.eql(u8, line, fence) or
             (kind == .yaml and std.mem.eql(u8, line, "..."));
         if (is_close) {
-            const body_start = if (nl < src.len) nl + 1 else src.len;
+            const body_start = if (nl < src.len) nextAfterLineBreak(src, nl) else src.len;
             return .{
                 .kind = kind,
                 .raw = src[raw_start..pos],
@@ -51,7 +52,7 @@ pub fn scan(src: []const u8, diag: ?*ev.Diagnostics) ?Result {
             };
         }
         if (nl >= src.len) break;
-        pos = nl + 1;
+        pos = nextAfterLineBreak(src, nl);
     }
 
     if (diag) |d| {
@@ -60,4 +61,9 @@ pub fn scan(src: []const u8, diag: ?*ev.Diagnostics) ?Result {
         });
     }
     return null;
+}
+
+fn nextAfterLineBreak(src: []const u8, nl: usize) usize {
+    if (nl < src.len and src[nl] == '\r' and nl + 1 < src.len and src[nl + 1] == '\n') return nl + 2;
+    return @min(nl + 1, src.len);
 }

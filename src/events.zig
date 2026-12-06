@@ -251,10 +251,30 @@ pub fn lineCol(src: []const u8, byte_offset: u32) struct { line: u32, col: u32 }
     const end = @min(@as(usize, byte_offset), src.len);
     var line: u32 = 1;
     var last_nl: usize = 0;
-    for (src[0..end], 0..) |c, i| {
-        if (c == '\n') {
+    // Handle CR, LF, and CRLF consistently with the block parser so lone '\r' line endings report accurate lines.
+    var i: usize = 0;
+    while (i < end) {
+        if (src[i] == '\n') {
             line += 1;
             last_nl = i + 1;
+            i += 1;
+        } else if (src[i] == '\r') {
+            if (i + 1 < src.len and src[i + 1] == '\n') {
+                if (i + 1 < end) {
+                    line += 1;
+                    last_nl = i + 2;
+                    i += 2;
+                } else {
+                    // Offset points inside CRLF (between '\r' and '\n'); stay on the ending line.
+                    i += 1;
+                }
+            } else {
+                line += 1;
+                last_nl = i + 1;
+                i += 1;
+            }
+        } else {
+            i += 1;
         }
     }
     return .{ .line = line, .col = @intCast(end - last_nl + 1) };

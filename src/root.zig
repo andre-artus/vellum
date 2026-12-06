@@ -596,3 +596,309 @@ test "task list items expose exact UTF-8 task_mark_offset" {
     }
     try std.testing.expectEqual(expected.len, ast_idx);
 }
+
+test "Batch C: html footnote index >= 100 does not overflow bufPrint" {
+    const gpa = std.testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    for (1..106) |i| {
+        try src.print(gpa, "[^n{d}] ", .{i});
+    }
+    try src.appendSlice(gpa, "\n\n");
+    for (1..106) |i| {
+        try src.print(gpa, "[^n{d}]: note {d}\n", .{ i, i });
+    }
+    const out = try renderHtml(gpa, src.items, .{ .extensions = .github_mdview });
+    defer gpa.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "data-footnote-ref>105</a>") != null);
+}
+
+test "Batch C: tcolorbox unclosed bracket, single-line, nesting cap, spans, and footnotes" {
+    const gpa = std.testing.allocator;
+
+    // Unclosed `[` must not panic and unclosed `[title=Box` must not drop the last byte.
+    const raw_latex = @import("ext/raw_latex.zig");
+    _ = raw_latex.parseTcolorboxHeader("\\begin{tcolorbox}[");
+    const hdr = raw_latex.parseTcolorboxHeader("\\begin{tcolorbox}[title=Box");
+    try std.testing.expectEqualStrings("Box", hdr.title);
+
+    // Single-line tcolorbox strips `\end{tcolorbox}` and remaps spans inside `src`.
+    const single = "Lead\n\n\\begin{tcolorbox}hello *world*\\end{tcolorbox}\n";
+    const single_html = try renderHtml(gpa, single, .{ .extensions = .github_mdview });
+    defer gpa.free(single_html);
+    try std.testing.expect(std.mem.indexOf(u8, single_html, "<p>hello <em>world</em></p>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, single_html, "\\end{tcolorbox}") == null);
+
+    var single_doc = try parseAst(gpa, single, .{ .extensions = .github_mdview });
+    defer single_doc.deinit();
+    var saw_hello_span = false;
+    for (single_doc.nodes.items) |node| {
+        try std.testing.expect(node.source.start <= node.source.end);
+        try std.testing.expect(node.source.end <= single.len);
+        if (node.kind == .text and std.mem.eql(u8, node.kind.text.content, "world")) {
+            try std.testing.expectEqualStrings("world", single[node.source.start..node.source.end]);
+            saw_hello_span = true;
+        }
+    }
+    try std.testing.expect(saw_hello_span);
+
+    // Deeply nested tcolorbox caps recursion cleanly and falls back to verbatim raw_latex.
+    var nested: std.ArrayList(u8) = .empty;
+    defer nested.deinit(gpa);
+    for (0..22) |_| try nested.appendSlice(gpa, "\\begin{tcolorbox}\n");
+    try nested.appendSlice(gpa, "inner\n");
+    for (0..22) |_| try nested.appendSlice(gpa, "\\end{tcolorbox}\n");
+    const nested_html = try renderHtml(gpa, nested.items, .{ .extensions = .github_mdview });
+    defer gpa.free(nested_html);
+    try std.testing.expect(std.mem.indexOf(u8, nested_html, "<div class=\"raw-latex\">") != null);
+
+    // Footnotes inside tcolorbox resolve outer definitions and emit inline footnotes at doc end.
+    const with_fn =
+        \\[^a]: Outer note.
+        \\
+        \\\begin{tcolorbox}
+        \\See[^a] and inline^[Inside box].
+        \\\end{tcolorbox}
+        \\
+    ;
+    const fn_html = try renderHtml(gpa, with_fn, .{ .extensions = .github_mdview });
+    defer gpa.free(fn_html);
+    try std.testing.expect(std.mem.indexOf(u8, fn_html, "Outer note.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fn_html, "Inside box") != null);
+}
+
+test "Batch C: HTML declarations (CM 0.31.2) and html_failed cache isolation" {
+    const gpa = std.testing.allocator;
+    const out1 = try renderHtml(gpa, "a <!DOCTYPE> b", .{});
+    defer gpa.free(out1);
+    try std.testing.expectEqualStrings("<p>a <!DOCTYPE> b</p>\n", out1);
+
+    // Invalid `<!1` must not poison declaration cache for a valid `<!DOCTYPE html>` later in the same paragraph.
+    const out2 = try renderHtml(gpa, "<!1 <!DOCTYPE html>", .{});
+    defer gpa.free(out2);
+    try std.testing.expectEqualStrings("<p>&lt;!1 <!DOCTYPE html></p>\n", out2);
+}
+
+test "Batch C: AST footnote ref_count/ref_num and transitive/self footnote references" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\Body[^a] and[^b].
+        \\
+        \\[^a]: Self[^a].
+        \\
+        \\[^b]: Refers back[^a].
+        \\
+    ;
+    var doc = try parseAst(gpa, src, .{ .extensions = .github_mdview });
+    defer doc.deinit();
+
+    var a_def_refs: u32 = 0;
+    var a_ref_nums: [3]u32 = .{ 0, 0, 0 };
+    var a_ref_idx: usize = 0;
+    for (doc.nodes.items) |node| {
+        switch (node.kind) {
+            .block => |b| if (b == .footnote_def and std.mem.eql(u8, b.footnote_def.label, "a")) {
+                a_def_refs = b.footnote_def.ref_count;
+            },
+            .span => |s| if (s == .footnote_ref and std.mem.eql(u8, s.footnote_ref.label, "a")) {
+                if (a_ref_idx < a_ref_nums.len) a_ref_nums[a_ref_idx] = s.footnote_ref.ref_num;
+                a_ref_idx += 1;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 3), a_def_refs);
+    try std.testing.expectEqual(@as(usize, 3), a_ref_idx);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, &a_ref_nums);
+
+    const out = try renderHtml(gpa, src, .{ .extensions = .github_mdview });
+    defer gpa.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "href=\"#fnref-a\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "href=\"#fnref-a-2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "href=\"#fnref-a-3\"") != null);
+}
+
+test "Batch C: mapSpan multi-line/NUL clamping and inline footnote content offset" {
+    const gpa = std.testing.allocator;
+
+    // NUL byte expands to 3-byte U+FFFD; spans must remain clamped within `src.len`.
+    const nul_src = "a\x00b *c*\n";
+    var nul_doc = try parseAst(gpa, nul_src, .{});
+    defer nul_doc.deinit();
+    for (nul_doc.nodes.items) |node| {
+        try std.testing.expect(node.source.start <= node.source.end);
+        try std.testing.expect(node.source.end <= nul_src.len);
+    }
+
+    // Multi-line emphasis inside blockquote strips `> ` between lines; end offset must reach line 2.
+    const ml_src = "> *hello\n> world*\n";
+    var ml_doc = try parseAst(gpa, ml_src, .{});
+    defer ml_doc.deinit();
+    var checked_em = false;
+    for (ml_doc.nodes.items) |node| {
+        if (node.kind == .span and node.kind.span == .emphasis) {
+            try std.testing.expectEqualStrings("*hello\n> world*", ml_src[node.source.start..node.source.end]);
+            checked_em = true;
+        }
+    }
+    try std.testing.expect(checked_em);
+
+    // Inline footnote inner span must align to the content after `^[`, not shifted left by 2 bytes.
+    const inote_src = "Note^[**bold**]\n";
+    var inote_doc = try parseAst(gpa, inote_src, .{ .extensions = .github_mdview });
+    defer inote_doc.deinit();
+    var checked_strong = false;
+    for (inote_doc.nodes.items) |node| {
+        if (node.kind == .span and node.kind.span == .strong) {
+            try std.testing.expectEqualStrings("**bold**", inote_src[node.source.start..node.source.end]);
+            checked_strong = true;
+        }
+    }
+    try std.testing.expect(checked_strong);
+}
+
+test "Batch C: >=64 backticks, escaped autolinks, wikilink nesting, math runs, and false footnote diagnostics" {
+    const gpa = std.testing.allocator;
+
+    // Unclosed 64-backtick run must not prevent a later 65-backtick code span from matching.
+    var bt_src: std.ArrayList(u8) = .empty;
+    defer bt_src.deinit(gpa);
+    for (0..64) |_| try bt_src.append(gpa, '`');
+    try bt_src.appendSlice(gpa, " ");
+    for (0..65) |_| try bt_src.append(gpa, '`');
+    try bt_src.appendSlice(gpa, "ok");
+    for (0..65) |_| try bt_src.append(gpa, '`');
+    const bt_html = try renderHtml(gpa, bt_src.items, .{});
+    defer gpa.free(bt_html);
+    try std.testing.expect(std.mem.indexOf(u8, bt_html, "<code>ok</code>") != null);
+
+    // Backslash-escaped punctuation must not coalesce into GFM autolinks.
+    const esc_html = try renderHtml(gpa, "www\\.example.com and foo\\@bar.com", .{ .extensions = .gfm });
+    defer gpa.free(esc_html);
+    try std.testing.expect(std.mem.indexOf(u8, esc_html, "<a ") == null);
+
+    // Wikilink label containing a URL must not emit nested `<a>` elements.
+    const wl_html = try renderHtml(gpa, "[[Page|www.example.com]]", .{ .extensions = .obsidian });
+    defer gpa.free(wl_html);
+    try std.testing.expectEqualStrings("<p><a class=\"wikilink\" href=\"Page\">www.example.com</a></p>\n", wl_html);
+
+    // Failed math delimiter runs (`$$$x$$`, `$$y$`) must skip the whole `$` run rather than mid-parsing.
+    const math_html1 = try renderHtml(gpa, "$$$x$$", .{ .extensions = .github_mdview });
+    defer gpa.free(math_html1);
+    try std.testing.expectEqualStrings("<p>$$$x$$</p>\n", math_html1);
+    const math_html2 = try renderHtml(gpa, "$$y$", .{ .extensions = .github_mdview });
+    defer gpa.free(math_html2);
+    try std.testing.expectEqualStrings("<p>$$y$</p>\n", math_html2);
+
+    // `[^foo](url)`, `[^foo][ref]`, and `[^foo]{#id}` must not emit undefined-footnote diagnostics.
+    var diags = Diagnostics.init(gpa);
+    defer diags.deinit();
+    const link_src =
+        \\[^foo](https://example.com) and [^bar][r] and [^baz]{#id}
+        \\
+        \\[r]: https://example.org
+        \\
+    ;
+    const link_html = try renderHtml(gpa, link_src, .{
+        .extensions = .github_mdview,
+        .diagnostics = &diags,
+    });
+    defer gpa.free(link_html);
+    try std.testing.expectEqual(@as(usize, 0), diags.items.items.len);
+}
+
+test "Batch C: empty || table rows, opt-in table interruption, and lone CR line endings" {
+    const gpa = std.testing.allocator;
+
+    // `||` represents 1 empty cell so a 1-column table with empty header/body parses properly.
+    const tbl_src = "||\n|-|\n||\n";
+    const tbl_html = try renderHtml(gpa, tbl_src, .{ .extensions = .gfm });
+    defer gpa.free(tbl_html);
+    try std.testing.expect(std.mem.indexOf(u8, tbl_html, "<table>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tbl_html, "<th></th>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tbl_html, "<td></td>") != null);
+
+    // Footnote definitions, display math, and raw LaTeX page commands interrupt open tables.
+    const int_src =
+        \\| A |
+        \\| - |
+        \\| 1 |
+        \\[^n]: fn note
+        \\
+        \\| B |
+        \\| - |
+        \\| 2 |
+        \\$$
+        \\x
+        \\$$
+        \\
+        \\| C |
+        \\| - |
+        \\| 3 |
+        \\\newpage
+        \\
+    ;
+    const int_html = try renderHtml(gpa, int_src, .{ .extensions = .github_mdview });
+    defer gpa.free(int_html);
+    try std.testing.expect(std.mem.indexOf(u8, int_html, "<td>[^n]: fn note</td>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, int_html, "<div class=\"math-display\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, int_html, "<div class=\"raw-latex\">\\newpage") != null);
+
+    // Lone `\r` line endings work in events.lineCol, front matter, display math, and raw LaTeX.
+    const cr_lc = events.lineCol("a\rb\rc", 4);
+    try std.testing.expectEqual(@as(u32, 3), cr_lc.line);
+    try std.testing.expectEqual(@as(u32, 1), cr_lc.col);
+
+    const cr_doc_src = "---\rtitle: CR\r---\r$$\rx+1\r$$\r\\begin{align}\ry\r\\end{align}\r";
+    const cr_html = try renderHtml(gpa, cr_doc_src, .{ .extensions = .github_mdview });
+    defer gpa.free(cr_html);
+    try std.testing.expect(std.mem.indexOf(u8, cr_html, "math-display") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cr_html, "<div class=\"raw-latex\">\\begin{align}") != null);
+}
+
+test "Batch C: O(n) stress regressions (emphasis, brackets, link-refs, autolinks, inline fn, raw_latex)" {
+    const gpa = std.testing.allocator;
+
+    // 1. Nested emphasis (`*a ` * 3000 + `a*` * 3000).
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    for (0..3000) |_| try buf.appendSlice(gpa, "*a ");
+    for (0..3000) |_| try buf.appendSlice(gpa, "a* ");
+    const em_out = try renderHtml(gpa, buf.items, .{});
+    defer gpa.free(em_out);
+    try std.testing.expect(std.mem.indexOf(u8, em_out, "<em>") != null);
+
+    // 2. Repeated unclosed inline footnotes followed by a valid inline footnote.
+    buf.clearRetainingCapacity();
+    for (0..3000) |_| try buf.appendSlice(gpa, "^[");
+    try buf.appendSlice(gpa, "ok]");
+    const fn_out = try renderHtml(gpa, buf.items, .{ .extensions = .github_mdview });
+    defer gpa.free(fn_out);
+    try std.testing.expect(std.mem.indexOf(u8, fn_out, "data-footnote-ref>1</a>") != null);
+
+    // 3. Repeated unclosed `\begin{align}` followed by a valid closed block.
+    buf.clearRetainingCapacity();
+    for (0..2000) |_| try buf.appendSlice(gpa, "\\begin{align}\n");
+    try buf.appendSlice(gpa, "z\n\\end{align}\n");
+    const lx_out = try renderHtml(gpa, buf.items, .{ .extensions = .github_mdview });
+    defer gpa.free(lx_out);
+    try std.testing.expect(std.mem.indexOf(u8, lx_out, "<div class=\"raw-latex\">\\begin{align}") != null);
+
+    // 4. Repeated `_www.` and trailing `)` in GFM autolinks.
+    buf.clearRetainingCapacity();
+    for (0..2000) |_| try buf.appendSlice(gpa, "_www.");
+    try buf.appendSlice(gpa, " http://example.com/");
+    for (0..3000) |_| try buf.append(gpa, ')');
+    const al_out = try renderHtml(gpa, buf.items, .{ .extensions = .gfm });
+    defer gpa.free(al_out);
+    try std.testing.expect(std.mem.indexOf(u8, al_out, "href=\"http://example.com/\"") != null);
+
+    // 5. Many link-reference-only paragraphs (`unlinkLastChild` O(1)) and brackets (`handleCloseBracket` O(n)).
+    buf.clearRetainingCapacity();
+    for (0..2000) |i| try buf.print(gpa, "[r{d}]: /u{d}\n\n", .{ i, i });
+    for (0..1500) |_| try buf.appendSlice(gpa, "[");
+    for (0..1500) |_| try buf.appendSlice(gpa, "[x](/y)");
+    const lr_out = try renderHtml(gpa, buf.items, .{});
+    defer gpa.free(lr_out);
+    try std.testing.expect(std.mem.indexOf(u8, lr_out, "href=\"/y\"") != null);
+}

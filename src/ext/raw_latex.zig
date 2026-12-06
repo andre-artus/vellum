@@ -42,7 +42,8 @@ pub fn isPageCommandLine(rest: []const u8) bool {
     for (page_commands) |cmd| {
         if (std.mem.startsWith(u8, s[1..], cmd)) {
             const tail = s[1 + cmd.len ..];
-            if (tail.len == 0 or tail[0] == '[') return true;
+            // Require a closed `[...]` optional argument so malformed text like `\pagebreak[foo` is not consumed.
+            if (tail.len == 0 or (tail.len >= 2 and tail[0] == '[' and tail[tail.len - 1] == ']')) return true;
         }
     }
     return false;
@@ -58,14 +59,15 @@ pub fn hasMatchingEnvEnd(src: []const u8, start: usize, name: []const u8) bool {
     var depth: usize = 0;
     var pos = start;
     while (pos < src.len) {
-        const nl = std.mem.indexOfScalarPos(u8, src, pos, '\n') orelse src.len;
+        // Support LF, CRLF, and lone CR line endings consistently with blocks.zig.
+        const nl = std.mem.indexOfAnyPos(u8, src, pos, "\n\r") orelse src.len;
         const line = src[pos..nl];
         depth += std.mem.count(u8, line, begin_tag);
         const ends = std.mem.count(u8, line, end_tag);
         if (ends >= depth and depth > 0) return true;
         depth -= ends;
         if (nl >= src.len) break;
-        pos = nl + 1;
+        pos = if (src[nl] == '\r' and nl + 1 < src.len and src[nl + 1] == '\n') nl + 2 else nl + 1;
     }
     return false;
 }
@@ -97,14 +99,15 @@ pub fn parseTcolorboxHeader(first_line: []const u8) TcolorboxHeader {
     const start = std.mem.indexOf(u8, first_line, prefix) orelse return out;
     var rest = first_line[start + prefix.len ..];
     if (rest.len > 0 and rest[0] == '[') {
-        const close = findClosingBracket(rest) orelse rest.len - 1;
+        // Clamp unclosed `[` to `rest.len` (not `rest.len - 1`, which panics on "[" and drops the last byte).
+        const close = findClosingBracket(rest) orelse rest.len;
         var it = OptionIterator{ .s = rest[1..close] };
         while (it.next()) |kv| {
             if (std.mem.eql(u8, kv.key, "title")) out.title = kv.value;
             if (std.mem.eql(u8, kv.key, "colback")) out.colback = kv.value;
             if (std.mem.eql(u8, kv.key, "colframe")) out.colframe = kv.value;
         }
-        rest = rest[@min(close + 1, rest.len)..];
+        rest = if (close < rest.len) rest[close + 1 ..] else "";
     }
     out.rest = std.mem.trim(u8, rest, " \t\r");
     return out;

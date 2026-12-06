@@ -310,13 +310,10 @@ pub fn matchRawHtmlInline(src: []const u8) ?usize {
             if (std.mem.indexOfPos(u8, src, 9, "]]>")) |end| return end + 3;
             return null;
         }
-        // Declaration: <![A-Za-z]+ [^>]* >
+        // Declaration (CommonMark 0.31.2 §6.6): `<!` + ASCII letter + zero or more non-`>` chars + `>`.
+        // (Whitespace after the leading letter is not required by 0.31.2, e.g. `<!DOCTYPE>`.)
         if (src.len >= 4 and std.ascii.isAlphabetic(src[2])) {
-            var i: usize = 3;
-            while (i < src.len and std.ascii.isAlphabetic(src[i])) i += 1;
-            if (i < src.len and isHtmlWs(src[i])) {
-                if (std.mem.indexOfScalarPos(u8, src, i + 1, '>')) |end| return end + 1;
-            }
+            if (std.mem.indexOfScalarPos(u8, src, 3, '>')) |end| return end + 1;
             return null;
         }
     }

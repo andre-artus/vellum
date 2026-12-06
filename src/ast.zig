@@ -119,7 +119,8 @@ fn dupeBlock(a: std.mem.Allocator, b: ev.Block) !ev.Block {
         } },
         .raw_latex => |rl| .{ .raw_latex = .{ .kind = rl.kind, .env_name = try a.dupe(u8, rl.env_name) } },
         .table => |t| .{ .table = .{ .alignments = try a.dupe(ev.Align, t.alignments) } },
-        .footnote_def => |fd| .{ .footnote_def = .{ .label = try a.dupe(u8, fd.label), .index = fd.index } },
+        // Preserve ref_count so AST consumers see all back-references for footnote definitions.
+        .footnote_def => |fd| .{ .footnote_def = .{ .label = try a.dupe(u8, fd.label), .index = fd.index, .ref_count = fd.ref_count } },
         .anchor => |an| .{ .anchor = .{ .id = try a.dupe(u8, an.id), .attach_prev = an.attach_prev } },
         else => b,
     };
@@ -130,7 +131,8 @@ fn dupeSpan(a: std.mem.Allocator, s: ev.Span) !ev.Span {
         .link => |l| .{ .link = .{ .href = try a.dupe(u8, l.href), .title = try a.dupe(u8, l.title), .autolink = l.autolink } },
         .image => |im| .{ .image = .{ .src = try a.dupe(u8, im.src), .title = try a.dupe(u8, im.title) } },
         .wikilink => |wl| .{ .wikilink = .{ .target = try a.dupe(u8, wl.target) } },
-        .footnote_ref => |fr| .{ .footnote_ref = .{ .label = try a.dupe(u8, fr.label), .index = fr.index } },
+        // Preserve ref_num so AST consumers can distinguish repeated references to the same footnote.
+        .footnote_ref => |fr| .{ .footnote_ref = .{ .label = try a.dupe(u8, fr.label), .index = fr.index, .ref_num = fr.ref_num } },
         .anchor => |an| .{ .anchor = .{ .id = try a.dupe(u8, an.id), .bracketed = an.bracketed } },
         else => s,
     };
