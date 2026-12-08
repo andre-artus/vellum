@@ -61,11 +61,15 @@ try vellum.parse(gpa, markdown_src, .{
 | `src/ast.zig` | Optional flat-arena AST consumer |
 | `src/ext/` | Opt-in extensions: `frontmatter.zig`, `math.zig`, `footnotes.zig`, `wikilinks.zig`, `callouts.zig`, `raw_latex.zig`, `anchors.zig` |
 
-## Build & Test
+## Building
 
-Requires Zig 0.17.1. No external dependencies and no `libc`.
+Prerequisites:
+- [Zig 0.17.1](https://ziglang.org/download/) — no external dependencies and no `libc`
 
 ```powershell
+git clone https://github.com/andre-artus/vellum.git
+cd vellum
+
 zig build test                          # unit tests + pathological O(n) stress tests
 zig build spec                          # CommonMark 0.31.2 (652/652) + GFM extensions (30/30)
 zig build bench -Doptimize=ReleaseFast  # throughput and O(n) scaling benchmarks
